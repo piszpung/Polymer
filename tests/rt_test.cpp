@@ -26,14 +26,17 @@ int main (int argc, char** argv)
         proc.setPlayConfigDetails (0, 2, 48000.0, 512);
         proc.prepareToPlay (48000.0, 512);
         if (! proc.loadSampleFile (juce::File (argv[1]))) return 3;
-        proc.transmute(); proc.waitUntilIdle (30000);
-        auto orbs = proc.getOrbs();
+        proc.startAlembic(); proc.waitUntilIdle (120000);
+        auto orbs = proc.getNodes();
 
         long blocks = 0;
         for (int round = 0; round < 40; ++round)
         {
-            if (round % 5 == 1 && ! orbs.empty()) proc.selectOrb (orbs[(size_t) round % orbs.size()].id, true, false);   // audition + select while audio runs
-            if (round % 10 == 9) { proc.selectOrb (0, false, false); proc.transmute(); }                                  // worker adds/prunes sounds meanwhile
+            if (round % 5 == 1 && ! orbs.empty()) proc.select (orbs[(size_t) round % orbs.size()].id, true);           // audition + select while audio runs
+            if (round % 5 == 3) proc.growBranch (proc.getSelected(), (float) round, 0.5f);                           // new branches, gene edits
+            if (round % 7 == 2 && proc.getSelected() > 0) proc.setElement (proc.getSelected(), round % 6, 0.8f);
+            if (round == 20) proc.startAlembic();                                                                  // the worker grows meanwhile
+            if (round == 30) proc.select (0, true);
             for (int b = 0; b < 40; ++b)
             {
                 juce::AudioBuffer<float> buf (2, 512);
@@ -47,13 +50,13 @@ int main (int argc, char** argv)
             }
             juce::Thread::sleep (5);
         }
-        proc.waitUntilIdle (30000);
+        proc.waitUntilIdle (120000);
         std::printf ("processBlock calls: %ld, heap allocations inside them: %ld\n", blocks, g_allocs.load());
         if (g_allocs.load() != 0) rc = 1;
 
         juce::MemoryBlock st; proc.getStateInformation (st);
         PolymerAudioProcessor p2; p2.setPlayConfigDetails (0, 2, 48000.0, 512); p2.prepareToPlay (48000.0, 512);
-        p2.setStateInformation (st.getData(), (int) st.getSize()); p2.waitUntilIdle (60000);
+        p2.setStateInformation (st.getData(), (int) st.getSize());
         p2.loadSampleFile (juce::File (argv[1]));            // replace the sample (retires every sound)
     }
     std::puts (rc == 0 ? "RT OK" : "RT FAIL");

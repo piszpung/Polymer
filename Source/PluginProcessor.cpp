@@ -6,10 +6,14 @@ juce::AudioProcessorValueTreeState::ParameterLayout PolymerAudioProcessor::creat
 {
     using namespace juce;
     std::vector<std::unique_ptr<RangedAudioParameter>> p;
+    // (the id "chaos" is kept from earlier versions: it is now how far MUTATE moves the sound)
     p.push_back (std::make_unique<AudioParameterFloat> (
-        ParameterID { "chaos", 1 }, "Chaos", NormalisableRange<float> (0.0f, 100.0f, 0.1f), 40.0f,
+        ParameterID { "chaos", 1 }, "Mutation", NormalisableRange<float> (0.0f, 100.0f, 0.1f), 45.0f,
         AudioParameterFloatAttributes().withLabel ("%")));
     p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "gate", 1 }, "Gate", false));
+    p.push_back (std::make_unique<AudioParameterFloat> (
+        ParameterID { "volume", 2 }, "Volume", NormalisableRange<float> (-24.0f, 6.0f, 0.1f), 0.0f,
+        AudioParameterFloatAttributes().withLabel ("dB")));
     return { p.begin(), p.end() };
 }
 
@@ -17,16 +21,16 @@ PolymerAudioProcessor::PolymerAudioProcessor()
     : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       apvts (*this, nullptr, "PARAMS", createLayout())
 {
-    pChaos = apvts.getRawParameterValue ("chaos");
-    pGate  = apvts.getRawParameterValue ("gate");
+    pMutation = apvts.getRawParameterValue ("chaos");
+    pGate = apvts.getRawParameterValue ("gate");
+    pVolume = apvts.getRawParameterValue ("volume");
     formats.registerBasicFormats();
     worker.startThread (juce::Thread::Priority::low);
 }
 
 PolymerAudioProcessor::~PolymerAudioProcessor()
 {
-    worker.stopThread (8000);
-    purgeGraveyard (true);
+    worker.stopThread (10000);
 }
 
 bool PolymerAudioProcessor::isBusesLayoutSupported (const BusesLayout& l) const
@@ -38,6 +42,8 @@ void PolymerAudioProcessor::prepareToPlay (double sr, int)
 {
     hostRate = sr;
     sampler.prepare (sr);
+    synth.prepare (sr);
+    auditionVoice = -1;
 }
 
 //==============================================================================
@@ -50,40 +56,86 @@ void PolymerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     float* L = buffer.getWritePointer (0);
     float* R = buffer.getWritePointer (1);
 
-    if (const poly::Sound* a = auditionReq.exchange (nullptr))
+    const poly::Sound* sample = activeSample.load();
+    const int sel = selectedForAudio.load();
+
+    if (const int a = auditionReq.exchange (0))
     {
         sampler.stopAudition();
-        sampler.noteOn (60, 0.9f, a, true);
-        lastTriggerId.store (a->id);
+        synth.releaseVoice (auditionVoice, auditionAge);
+        if (a == 1 && sample != nullptr) sampler.noteOn (60, 0.9f, sample, true);
+        if (a == 2)
+        {
+            auditionVoice = synth.noteOn (activePatch.load(), 60, 0.85f);
+            auditionAge = synth.ageOf (auditionVoice);
+            auditionVoiceLeft = (int) (hostRate * juce::jlimit (0.25, 2.0, (double) holdSecondsForAudio.load()));
+        }
+        lastTriggerId.store (sel);
         triggerCount.fetch_add (1);
     }
+
+    switch (previewCmd.exchange (0))
+    {
+        case 1:
+            sampler.stopAudition();
+            synth.releaseVoice (auditionVoice, auditionAge);
+            auditionVoice = synth.noteOn (activePatch.load(), 60, 0.85f);
+            auditionAge = synth.ageOf (auditionVoice);
+            auditionVoiceLeft = 1 << 30; previewOn = true; previewSeen = previewVersion.load();
+            break;
+        case 3:
+            if (previewOn) { synth.releaseVoice (auditionVoice, auditionAge); auditionVoice = -1; previewOn = false; }
+            break;
+        default: break;
+    }
+    if (previewOn && previewVersion.load() != previewSeen)
+    {
+        previewSeen = previewVersion.load();
+        synth.retuneVoice (auditionVoice, auditionAge, activePatch.load());
+    }
+
+    auto renderTo = [&] (int from, int to)
+    {
+        if (to <= from) return;
+        sampler.render (L + from, R + from, to - from);
+        synth.render (L + from, R + from, to - from);
+    };
 
     const bool cut = pGate->load() > 0.5f;
     int pos = 0;
     for (const auto meta : midi)
     {
         const int t = juce::jlimit (0, n, meta.samplePosition);
-        if (t > pos) { sampler.render (L + pos, R + pos, t - pos); pos = t; }
+        renderTo (pos, t); pos = std::max (pos, t);
         const auto m = meta.getMessage();
-        if (m.isNoteOn())
+        if (m.isNoteOn() && hasAudioSource.load())
         {
-            if (const poly::Sound* s = active.load())
-            {
-                sampler.noteOn (m.getNoteNumber(), m.getFloatVelocity(), s, false);
-                lastTriggerId.store (s->id);
-                triggerCount.fetch_add (1);
-            }
+            if (sample != nullptr) sampler.noteOn (m.getNoteNumber(), m.getFloatVelocity(), sample, false);
+            else synth.noteOn (activePatch.load(), m.getNoteNumber(), m.getFloatVelocity());
+            lastTriggerId.store (sel);
+            triggerCount.fetch_add (1);
         }
-        else if (m.isNoteOff())                         sampler.noteOff (m.getNoteNumber(), cut);
-        else if (m.isAllNotesOff() || m.isAllSoundOff()) sampler.allOff();
-        else if (m.isPitchWheel())                      sampler.setPitchBend ((float) (m.getPitchWheelValue() - 8192) / 8192.0f * 2.0f);
+        else if (m.isNoteOff())                         { sampler.noteOff (m.getNoteNumber(), cut); synth.noteOff (m.getNoteNumber()); }
+        else if (m.isAllNotesOff() || m.isAllSoundOff()) { sampler.allOff(); synth.releaseAll(); }
+        else if (m.isPitchWheel())
+        {
+            const float b = (float) (m.getPitchWheelValue() - 8192) / 8192.0f * 2.0f;
+            sampler.setPitchBend (b); synth.setPitchBend (b);
+        }
     }
-    if (pos < n) sampler.render (L + pos, R + pos, n - pos);
+    renderTo (pos, n);
 
+    if (auditionVoice >= 0)
+    {
+        auditionVoiceLeft -= n;
+        if (auditionVoiceLeft <= 0) { synth.releaseVoice (auditionVoice, auditionAge); auditionVoice = -1; }
+    }
+
+    const float vol = juce::Decibels::decibelsToGain (pVolume->load());
     float pk = 0.0f;
     for (int i = 0; i < n; ++i)
     {
-        L[i] = poly::softClip (L[i] * 0.8f); R[i] = poly::softClip (R[i] * 0.8f);
+        L[i] = poly::softClip (L[i] * 0.8f * vol); R[i] = poly::softClip (R[i] * 0.8f * vol);
         pk = std::max (pk, std::max (std::fabs (L[i]), std::fabs (R[i])));
     }
     outPeak.store (std::max (outPeak.load (std::memory_order_relaxed), pk), std::memory_order_relaxed);
@@ -91,45 +143,51 @@ void PolymerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
 }
 
 //==============================================================================
-// Tree management
+// The plant
 //==============================================================================
-std::shared_ptr<poly::Sound> PolymerAudioProcessor::findLocked (int id) const
+PolymerAudioProcessor::Node* PolymerAudioProcessor::findLocked (int id)
 {
-    for (auto& s : sounds) if (s->id == id) return s;
+    for (auto& nd : nodes) if (nd.id == id) return &nd;
+    return nullptr;
+}
+const PolymerAudioProcessor::Node* PolymerAudioProcessor::findLocked (int id) const
+{
+    for (auto& nd : nodes) if (nd.id == id) return &nd;
     return nullptr;
 }
 
-void PolymerAudioProcessor::retireLocked (const std::shared_ptr<poly::Sound>& s)
+float PolymerAudioProcessor::heatOf (const poly::Patch& p)
 {
-    s->retired.store (true);
-    const poly::Sound* p = s.get();
-    const poly::Sound* expected = p;
-    auditionReq.compare_exchange_strong (expected, nullptr);
-    graveyard.emplace_back (s, juce::Time::getMillisecondCounter());   // stays alive a few seconds: voices fade out
+    // FIRE and AIR make it hot, WATER and EARTH cool
+    return std::clamp (0.5f + 0.9f * (poly::elementValue (p, 0) - 0.5f) + 0.3f * (p.g[poly::gCutoff] - 0.5f) - 0.3f * (poly::elementValue (p, 3) - 0.5f), 0.0f, 1.0f);
 }
 
-void PolymerAudioProcessor::purgeGraveyard (bool all)
+void PolymerAudioProcessor::applySelectionLocked()
 {
-    std::vector<std::shared_ptr<poly::Sound>> dead;
+    const Node* nd = findLocked (selected);
+    if (nd == nullptr || selected == 0) { selected = 0; activeSample.store (source.get()); }
+    else { activePatch.store (nd->patch); activeSample.store (nullptr); }
+    selectedForAudio.store (selected);
+}
+
+void PolymerAudioProcessor::pruneLocked()
+{
+    while ((int) nodes.size() - 1 > kMaxNodes)
     {
-        const juce::ScopedLock sl (lock);
-        const auto now = juce::Time::getMillisecondCounter();
-        for (size_t i = 0; i < graveyard.size();)
-            if (all || now - graveyard[i].second > 4000u) { dead.push_back (std::move (graveyard[i].first)); graveyard.erase (graveyard.begin() + (long) i); }
-            else ++i;
+        // protected: the seed, the selected branch and everything it grew from
+        std::vector<int> prot { 0 };
+        for (int id = selected; id > 0;) { prot.push_back (id); const Node* nd = findLocked (id); id = nd ? nd->parent : 0; }
+        int victim = -1;
+        for (auto& nd : nodes)
+        {
+            if (nd.id == 0 || std::find (prot.begin(), prot.end(), nd.id) != prot.end()) continue;
+            bool leaf = true;
+            for (auto& o : nodes) if (o.parent == nd.id) { leaf = false; break; }
+            if (leaf) { victim = nd.id; break; }   // oldest leaf first (nodes are in creation order)
+        }
+        if (victim < 0) break;
+        nodes.erase (std::remove_if (nodes.begin(), nodes.end(), [victim] (const Node& x) { return x.id == victim; }), nodes.end());
     }
-    dead.clear();   // freed here, outside the lock and never on the audio thread
-}
-
-std::shared_ptr<poly::Sound> PolymerAudioProcessor::makeSound (int id, int parent, int gen, poly::Dna dna, poly::Audio&& a, float parentHue) const
-{
-    auto s = std::make_shared<poly::Sound>();
-    s->id = id; s->parent = parent; s->generation = gen; s->dna = dna;
-    s->audio = std::move (a);
-    s->seconds = (float) (s->audio.size() / s->audio.sr);
-    s->peaks = poly::makePeaks (s->audio);
-    s->hue = id <= 0 ? 0.5f : (parent <= 0 ? poly::hueFromSeed (dna.seed) : poly::childHue (parentHue, dna.seed));
-    return s;
 }
 
 namespace
@@ -163,12 +221,24 @@ bool decodeFlac (const juce::MemoryBlock& block, poly::Audio& a)
     std::copy (buf.getReadPointer (1), buf.getReadPointer (1) + n, a.ch[1].begin());
     return true;
 }
+
+juce::String genesToString (const poly::Patch& p)
+{
+    juce::StringArray s;
+    for (float v : p.g) s.add (juce::String (v, 4));
+    return s.joinIntoString (",");
+}
+bool genesFromString (const juce::String& str, poly::Patch& p)
+{
+    juce::StringArray s; s.addTokens (str, ",", "");
+    if (s.size() != poly::kGenes && s.size() != poly::kGenesV6) return false;   // v6 projects: the new genes keep their defaults (off)
+    for (int i = 0; i < s.size(); ++i) p.g[(size_t) i] = juce::jlimit (0.0f, 1.0f, s[i].getFloatValue());
+    return true;
+}
 } // namespace
 
 void PolymerAudioProcessor::setSource (poly::Audio&& a, bool wasTrimmed, const juce::MemoryBlock* encoded)
 {
-    // The source always goes through the exact same 16-bit FLAC encode -> decode path that a saved project uses,
-    // so a restored project re-creates bit-identical variations.
     juce::MemoryBlock block;
     if (encoded != nullptr) block = *encoded;
     else for (auto& c : a.ch) for (auto& v : c) v = std::clamp (v, -1.0f, 1.0f);
@@ -177,117 +247,250 @@ void PolymerAudioProcessor::setSource (poly::Audio&& a, bool wasTrimmed, const j
     if (block.getSize() > 0 && decodeFlac (block, dec)) a = std::move (dec);
     else block.reset();
     const float rms = poly::activeRms (a);
+    const poly::Target t = poly::makeTarget (a);
 
-    auto src = makeSound (0, -1, 0, {}, std::move (a));
+    auto snd = std::make_shared<poly::Sound>();
+    snd->id = 0; snd->audio = std::move (a);
+    snd->seconds = (float) (snd->audio.size() / snd->audio.sr);
+    snd->peaks = poly::makePeaks (snd->audio);
     {
         const juce::ScopedLock sl (lock);
-        ++epoch;
-        for (auto& s : sounds) retireLocked (s);
-        sounds.clear();
-        sounds.push_back (src);
-        sourceFlac = std::move (block);
-        selected = 0; nextId = 1; wantSelected = -1;
+        ++epoch;                                   // a running Alembic is dropped
+        if (source) { source->retired.store (true); oldSources.emplace_back (source, juce::Time::getMillisecondCounter()); }
+        source = snd;
+        nodes.clear();
+        Node seed; seed.id = 0; seed.parent = -1; nodes.push_back (seed);
+        selected = 0; nextId = 1;
         refRms = rms;
-        pending.store (0);
-        active.store (src.get());
+        holdSeconds = t.valid() ? (float) (t.hold / poly::Target::kRate) : 1.0f;
+        rootGuess = t.valid() ? t.root : 0.0f;
+        holdSecondsForAudio.store (holdSeconds);
+        sourceFlac = std::move (block);
+        sourcePeaks = snd->peaks;
+        applySelectionLocked();
     }
-    {
-        const juce::ScopedLock sl (queueLock);
-        jobs.clear();
-    }
+    hasAudioSource.store (true);
+    growRequest.store (false);
     trimmed.store (wasTrimmed);
     sampleVersion.fetch_add (1);
+    bump();
 }
 
-int PolymerAudioProcessor::findPrunableLocked (int protectedParent) const
+bool PolymerAudioProcessor::startAlembic (int fromId)
 {
-    std::vector<int> childCount ((size_t) nextId + 1, 0);
-    for (auto& s : sounds) if (s->id > 0 && s->parent >= 0 && s->parent <= nextId) ++childCount[(size_t) s->parent];
-    std::vector<char> prot ((size_t) nextId + 1, 0);
-    prot[0] = 1;
-    if (protectedParent >= 0 && protectedParent <= nextId) prot[(size_t) protectedParent] = 1;
-    for (int id = selected; id > 0;)       // selected sound and all its ancestors
-    {
-        if (id <= nextId) prot[(size_t) id] = 1;
-        auto s = findLocked (id);
-        id = s ? s->parent : 0;
-    }
-    for (auto& s : sounds)
-        if (s->id > 0 && ! prot[(size_t) s->id] && childCount[(size_t) s->id] == 0) return s->id;
-    return -1;
-}
-
-bool PolymerAudioProcessor::transmute()
-{
-    Job job;
     {
         const juce::ScopedLock sl (lock);
-        if (sounds.empty() || pending.load() > 0) return false;
-        const int parent = selected;
-        for (;;)   // dissolve the oldest leaves when the cloud is full
-        {
-            const int total = (int) sounds.size() - 1 + kBatch;
-            if (total <= kMaxOrbs) break;
-            const int victim = findPrunableLocked (parent);
-            if (victim < 0) break;
-            for (size_t i = 0; i < sounds.size(); ++i)
-                if (sounds[i]->id == victim) { retireLocked (sounds[i]); sounds.erase (sounds.begin() + (long) i); break; }
-        }
-        job.epoch = epoch;
-        const float chaos = pChaos->load() * 0.01f;
-        for (int i = 0; i < kBatch; ++i) job.specs.push_back ({ nextId++, parent, 0u, chaos });
-        pending.store (kBatch);
+        if (source == nullptr || growing.load()) return false;
+        if (fromId > 0 && findLocked (fromId) == nullptr) return false;
+        ++epoch;
+        growFrom = fromId;
+        if (fromId == 0) { nodes.resize (1); selected = 0; applySelectionLocked(); }   // a new plant
     }
-    {
-        const juce::ScopedLock sl (queueLock);
-        jobs.push_back (std::move (job));
-    }
+    growProgress.store (0.0f);
+    growing.store (true);
+    growRequest.store (true);
+    bump();
     worker.notify();
     return true;
 }
 
-void PolymerAudioProcessor::selectOrb (int id, bool audition, bool bloom)
+poly::Patch PolymerAudioProcessor::branchPatchLocked (int parentId, float angle, float length) const
 {
-    bool doBloom = false;
+    const Node* parent = findLocked (parentId);
+    if (parent == nullptr) return {};
+    // the seed has no patch of its own: its branches start from the best Alembic result (or a neutral patch)
+    poly::Patch base = parent->patch;
+    if (parent->id == 0)
     {
-        const juce::ScopedLock sl (lock);
-        auto s = findLocked (id);
-        if (! s) return;
-        selected = id;
-        active.store (s.get());
-        if (audition) auditionReq.store (s.get());
-        if (bloom && id > 0 && pending.load() == 0)
-        {
-            doBloom = true;
-            for (auto& o : sounds) if (o->parent == id) { doBloom = false; break; }
-        }
+        const Node* best = nullptr;
+        for (auto& nd : nodes) if (nd.geno && nd.parent == 0 && (best == nullptr || nd.match > best->match)) best = &nd;
+        if (best) base = best->patch;
+        else { base = poly::Patch(); base.root = rootGuess; }
     }
-    if (doBloom) transmute();
+    return poly::mutate (base, (uint32_t) (parentId * 7919 + 17), angle, std::clamp (length, 0.0f, 1.0f));
 }
 
-bool PolymerAudioProcessor::hasSource() const { const juce::ScopedLock sl (lock); return ! sounds.empty(); }
+void PolymerAudioProcessor::previewBranch (int parentId, float angle, float length)
+{
+    bool start;
+    {
+        const juce::ScopedLock sl (lock);
+        if (source == nullptr || findLocked (parentId) == nullptr) return;
+        poly::Patch p = branchPatchLocked (parentId, angle, length);
+        if (const Node* par = findLocked (parentId); par != nullptr && par->id > 0) p.level = par->patch.level;   // calibrated on release
+        else poly::calibrateLevel (p, refRms, 0.3f);
+        activePatch.store (p);
+        activeSample.store (nullptr);
+        start = ! previewActive;
+        previewActive = true;
+    }
+    if (start) previewCmd.store (1);
+    previewVersion.fetch_add (1);
+}
+
+void PolymerAudioProcessor::endPreview()
+{
+    {
+        const juce::ScopedLock sl (lock);
+        if (! previewActive) return;
+        previewActive = false;
+        applySelectionLocked();
+    }
+    previewCmd.store (3);
+}
+
+void PolymerAudioProcessor::deleteBranch (int id)
+{
+    {
+        const juce::ScopedLock sl (lock);
+        if (id <= 0 || findLocked (id) == nullptr) return;
+        std::vector<int> gone { id };
+        for (bool more = true; more;)
+        {
+            more = false;
+            for (auto& nd : nodes)
+                if (std::find (gone.begin(), gone.end(), nd.id) == gone.end() && std::find (gone.begin(), gone.end(), nd.parent) != gone.end())
+                { gone.push_back (nd.id); more = true; }
+        }
+        nodes.erase (std::remove_if (nodes.begin(), nodes.end(), [&] (const Node& n) { return std::find (gone.begin(), gone.end(), n.id) != gone.end(); }), nodes.end());
+        if (std::find (gone.begin(), gone.end(), selected) != gone.end()) selected = 0;
+        applySelectionLocked();
+    }
+    bump();
+}
+
+void PolymerAudioProcessor::keepOnly (int id)
+{
+    {
+        const juce::ScopedLock sl (lock);
+        if (id <= 0 || findLocked (id) == nullptr) return;
+        std::vector<int> keep { 0 };
+        for (int a = id; a > 0;) { keep.push_back (a); const Node* nd = findLocked (a); a = nd ? nd->parent : 0; }   // the way to it
+        std::vector<int> sub { id };                                                                             // what grew from it
+        for (size_t k = 0; k < sub.size(); ++k)
+            for (auto& nd : nodes) if (nd.parent == sub[k]) sub.push_back (nd.id);
+        keep.insert (keep.end(), sub.begin(), sub.end());
+        nodes.erase (std::remove_if (nodes.begin(), nodes.end(), [&] (const Node& n) { return std::find (keep.begin(), keep.end(), n.id) == keep.end(); }), nodes.end());
+        selected = id;
+        applySelectionLocked();
+    }
+    bump();
+}
+
+int PolymerAudioProcessor::growBranch (int parentId, float angle, float length)
+{
+    int id = -1;
+    poly::Patch child;
+    {
+        const juce::ScopedLock sl (lock);
+        const Node* parent = findLocked (parentId);
+        if (parent == nullptr || source == nullptr) return -1;
+        previewActive = false;
+        id = nextId++;
+        child = branchPatchLocked (parentId, angle, length);
+        poly::calibrateLevel (child, refRms);
+        Node nd; nd.id = id; nd.parent = parentId; nd.gen = parent->gen + 1; nd.patch = child;
+        nd.angle = angle; nd.length = std::clamp (length, 0.05f, 1.0f);
+        nodes.push_back (nd);
+        selected = id;
+        pruneLocked();
+        applySelectionLocked();
+    }
+    previewCmd.store (3);
+    auditionReq.store (2);
+    bump();
+    return id;
+}
+
+void PolymerAudioProcessor::mutate()
+{
+    int parent;
+    float base;
+    { const juce::ScopedLock sl (lock); parent = selected; base = 0.0f; if (const Node* p = findLocked (parent)) base = p->angle; }
+    const float len = 0.12f + 0.85f * pMutation->load() * 0.01f;
+    juce::Random r;
+    int last = -1;
+    for (int i = 0; i < kMutateCount; ++i)
+    {
+        const float a = base + (float) (i - (kMutateCount - 1) * 0.5f) * 0.5f + r.nextFloat() * 0.2f;
+        last = growBranch (parent, a, len * (0.8f + 0.4f * r.nextFloat()));
+    }
+    if (last >= 0) select (last, true);
+}
+
+void PolymerAudioProcessor::select (int id, bool audition)
+{
+    bool isSeed;
+    {
+        const juce::ScopedLock sl (lock);
+        if (findLocked (id) == nullptr) return;
+        selected = id;
+        applySelectionLocked();
+        isSeed = id == 0;
+    }
+    if (audition) auditionReq.store (isSeed ? 1 : 2);
+    bump();
+}
+
+void PolymerAudioProcessor::auditionSelected()
+{
+    const juce::ScopedLock sl (lock);
+    auditionReq.store (selected == 0 ? 1 : 2);
+}
+
+bool PolymerAudioProcessor::hasSource() const { const juce::ScopedLock sl (lock); return source != nullptr; }
 int  PolymerAudioProcessor::getSelected() const { const juce::ScopedLock sl (lock); return selected; }
 
-std::vector<OrbView> PolymerAudioProcessor::getOrbs() const
+std::vector<NodeView> PolymerAudioProcessor::getNodes() const
 {
-    std::vector<OrbView> out;
+    std::vector<NodeView> out;
     const juce::ScopedLock sl (lock);
-    for (auto& s : sounds)
-        if (s->id > 0) out.push_back ({ s->id, s->parent, s->generation, s->hue, s->seconds });
+    for (auto& nd : nodes)
+        if (nd.id > 0) out.push_back ({ nd.id, nd.parent, nd.gen, nd.angle, nd.length, heatOf (nd.patch), nd.match, nd.geno });
     return out;
 }
 
-std::vector<float> PolymerAudioProcessor::getPeaks (int id) const
+std::vector<float> PolymerAudioProcessor::getPeaks() const { const juce::ScopedLock sl (lock); return sourcePeaks; }
+float PolymerAudioProcessor::getSourceSeconds() const { const juce::ScopedLock sl (lock); return source ? source->seconds : 0.0f; }
+
+void PolymerAudioProcessor::resetPlant()
 {
-    const juce::ScopedLock sl (lock);
-    auto s = findLocked (id);
-    return s ? s->peaks : std::vector<float>();
+    {
+        const juce::ScopedLock sl (lock);
+        if (source == nullptr) return;
+        ++epoch;
+        nodes.resize (1);
+        selected = 0;
+        applySelectionLocked();
+    }
+    growRequest.store (false);
+    bump();
 }
 
-float PolymerAudioProcessor::getSourceSeconds() const
+std::array<float, poly::kNumElements> PolymerAudioProcessor::getElements (int id) const
 {
+    std::array<float, poly::kNumElements> e {};
+    e.fill (0.5f);
     const juce::ScopedLock sl (lock);
-    return sounds.empty() ? 0.0f : sounds[0]->seconds;
+    if (const Node* nd = findLocked (id); nd != nullptr && id > 0)
+        for (int i = 0; i < poly::kNumElements; ++i) e[(size_t) i] = poly::elementValue (nd->patch, i);
+    return e;
+}
+
+bool PolymerAudioProcessor::canEdit (int id) const { const juce::ScopedLock sl (lock); return id > 0 && findLocked (id) != nullptr && ! growing.load(); }
+
+void PolymerAudioProcessor::setElement (int id, int element, float value)
+{
+    {
+        const juce::ScopedLock sl (lock);
+        Node* nd = findLocked (id);
+        if (nd == nullptr || id == 0) return;
+        poly::setElement (nd->patch, element, value);
+        poly::calibrateLevel (nd->patch, refRms, 0.4f);
+        nd->match = -1.0f;                       // edited by hand: no longer the Alembic result
+        if (selected == id) applySelectionLocked();
+    }
+    bump();
 }
 
 namespace
@@ -330,52 +533,59 @@ juce::String PolymerAudioProcessor::getExportDirName() const
     return d.getFileName().isNotEmpty() ? d.getFileName() : d.getFullPathName();
 }
 
-void PolymerAudioProcessor::resetCloud()
-{
-    {
-        const juce::ScopedLock sl (lock);
-        if (sounds.empty()) return;
-        ++epoch;                                         // renders still running are discarded
-        for (size_t i = 1; i < sounds.size(); ++i) retireLocked (sounds[i]);
-        sounds.resize (1);
-        selected = 0; wantSelected = -1;                 // nextId keeps counting, so ids are never reused
-        pending.store (0);
-        active.store (sounds[0].get());
-    }
-    const juce::ScopedLock sl (queueLock);
-    jobs.clear();
-}
-
 juce::File PolymerAudioProcessor::exportSound (int id, const juce::String& baseName) const
 {
-    std::shared_ptr<poly::Sound> s;
+    // the audio to write: the sample itself, or the branch's patch played at note 60 (key held as long as in the sample)
+    juce::AudioBuffer<float> buf;
+    double sr = 44100.0;
     {
         const juce::ScopedLock sl (lock);
-        s = findLocked (id);
+        const Node* nd = findLocked (id);
+        if (nd == nullptr || source == nullptr) return {};
+        if (id == 0)
+        {
+            sr = source->audio.sr;
+            buf.setSize (2, source->audio.size());
+            for (int ch = 0; ch < 2; ++ch) std::copy (source->audio.ch[ch].begin(), source->audio.ch[ch].end(), buf.getWritePointer (ch));
+        }
+        else
+        {
+            sr = 48000.0;
+            std::vector<float> L, R;
+            const int hold = (int) (std::max (0.15f, holdSeconds) * sr);
+            poly::renderPatch (nd->patch, sr, 60, hold, hold + (int) (5.0 * sr), L, R, 3);
+            float pk = 0.0f; for (size_t i = 0; i < L.size(); ++i) pk = std::max (pk, std::max (std::fabs (L[i]), std::fabs (R[i])));
+            if (pk < 1.0e-6f) return {};
+            int last = (int) L.size() - 1;
+            while (last > hold && std::fabs (L[(size_t) last]) < pk * 1.0e-3f && std::fabs (R[(size_t) last]) < pk * 1.0e-3f) --last;
+            const int len = std::min ((int) L.size(), last + (int) (0.02 * sr));
+            buf.setSize (2, len);
+            const float g = pk > 0.98f ? 0.98f / pk : 1.0f;
+            for (int i = 0; i < len; ++i)
+            {
+                const float fade = i > len - 256 ? (float) (len - i) / 256.0f : 1.0f;
+                buf.setSample (0, i, L[(size_t) i] * g * fade); buf.setSample (1, i, R[(size_t) i] * g * fade);
+            }
+        }
     }
-    if (s == nullptr || s->audio.size() < 2) return {};
 
-    // Exports are never deleted or overwritten: a sampler that was given one of these files refers to it by path.
     auto dir = getExportDir();
     if (! dir.createDirectory().wasOk())
     {
-        dir = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("Polymer exports");
+        dir = defaultExportDir();
         if (! dir.createDirectory().wasOk()) return {};
     }
-
     juce::String name = juce::File::createLegalFileName (baseName.isNotEmpty() ? baseName : juce::String ("Polymer"));
-    name += id == 0 ? juce::String ("_original") : "_poly" + juce::String (id);
+    name += id == 0 ? juce::String ("_original") : "_branch" + juce::String (id);
     name += "_" + juce::Time::getCurrentTime().formatted ("%Y%m%d-%H%M%S");
     auto file = dir.getChildFile (name + ".wav");
-    for (int n = 2; file.existsAsFile(); ++n) file = dir.getChildFile (name + "_" + juce::String (n) + ".wav");
+    for (int k = 2; file.existsAsFile(); ++k) file = dir.getChildFile (name + "_" + juce::String (k) + ".wav");
 
     std::unique_ptr<juce::OutputStream> out = std::make_unique<juce::FileOutputStream> (file);
     if (! static_cast<juce::FileOutputStream*> (out.get())->openedOk()) return {};
     juce::WavAudioFormat wav;
-    auto w = wav.createWriterFor (out, juce::AudioFormatWriterOptions().withSampleRate (s->audio.sr).withNumChannels (2).withBitsPerSample (24));
+    auto w = wav.createWriterFor (out, juce::AudioFormatWriterOptions().withSampleRate (sr).withNumChannels (2).withBitsPerSample (24));
     if (! w) return {};
-    juce::AudioBuffer<float> buf (2, s->audio.size());
-    for (int ch = 0; ch < 2; ++ch) std::copy (s->audio.ch[ch].begin(), s->audio.ch[ch].end(), buf.getWritePointer (ch));
     const bool ok = w->writeFromAudioSampleBuffer (buf, 0, buf.getNumSamples());
     w.reset();
     return ok && file.existsAsFile() ? file : juce::File();
@@ -386,14 +596,12 @@ bool PolymerAudioProcessor::waitUntilIdle (int timeoutMs) const
     const auto end = juce::Time::getMillisecondCounter() + (juce::uint32) timeoutMs;
     while (juce::Time::getMillisecondCounter() < end)
     {
-        if (pending.load() == 0) return true;
+        if (! growing.load() && ! growRequest.load()) return true;
         juce::Thread::sleep (10);
     }
-    return pending.load() == 0;
+    return ! growing.load();
 }
 
-//==============================================================================
-// Loading samples
 //==============================================================================
 bool PolymerAudioProcessor::loadSampleFile (const juce::File& file)
 {
@@ -417,92 +625,111 @@ bool PolymerAudioProcessor::loadSampleFile (const juce::File& file)
     if (poly::activeRms (a) < 1e-5f) return false;     // silence
 
     setSource (std::move (a), wasTrimmed);
-    selectOrb (0, true, false);
+    select (0, true);
     return true;
 }
 
 //==============================================================================
-// Worker thread
+// Alembic worker
 //==============================================================================
 void PolymerAudioProcessor::workerLoop (juce::Thread& t)
 {
     while (! t.threadShouldExit())
     {
-        Job job; bool have = false;
-        {
-            const juce::ScopedLock sl (queueLock);
-            if (! jobs.empty()) { job = std::move (jobs.front()); jobs.pop_front(); have = true; }
+        {   // old samples can go once no voice plays them any more (retired voices fade out within 5 ms)
+            std::vector<std::shared_ptr<poly::Sound>> dead;
+            {
+                const juce::ScopedLock sl (lock);
+                const auto now = juce::Time::getMillisecondCounter();
+                for (size_t i = 0; i < oldSources.size();)
+                    if (now - oldSources[i].second > 4000u) { dead.push_back (std::move (oldSources[i].first)); oldSources.erase (oldSources.begin() + (long) i); }
+                    else ++i;
+            }
         }
-        purgeGraveyard (false);
-        if (! have) { t.wait (250); continue; }
-        processJob (job, t);
+        if (! growRequest.exchange (false)) { t.wait (200); continue; }
+        int ep, from;
+        { const juce::ScopedLock sl (lock); ep = epoch; from = growFrom; }
+        runAlembic (t, ep, from);
+        growing.store (false);
+        growProgress.store (1.0f);
+        bump();
     }
 }
 
-bool PolymerAudioProcessor::publish (std::shared_ptr<poly::Sound> s, int ep)
+void PolymerAudioProcessor::runAlembic (juce::Thread& t, int ep, int fromId)
 {
-    const juce::ScopedLock sl (lock);
-    if (ep != epoch) return false;
-    const int id = s->id;
-    sounds.push_back (std::move (s));
-    pending.fetch_sub (1);
-    if (id == wantSelected)
+    poly::Audio src;
+    poly::Patch start;
+    float parentAngle = 0.0f; int parentGen = 0;
     {
-        selected = id;
-        active.store (sounds.back().get());
-        wantSelected = -1;
+        const juce::ScopedLock sl (lock);
+        if (ep != epoch || source == nullptr) return;
+        src = source->audio;
+        if (fromId > 0) { const Node* nd = findLocked (fromId); if (nd == nullptr) return; start = nd->patch; parentAngle = nd->angle; parentGen = nd->gen; }
     }
-    return true;
-}
+    const poly::Target target = poly::makeTarget (src);
+    if (! target.valid()) return;
 
-void PolymerAudioProcessor::processJob (const Job& job, juce::Thread& t)
-{
-    float ref;
-    { const juce::ScopedLock sl (lock); if (job.epoch != epoch) return; ref = refRms; }
+    poly::Search search (target, (uint64_t) juce::Time::currentTimeMillis() ^ 0x5bd1e995ull, fromId > 0 ? &start : nullptr);
+    std::array<int, poly::Search::kIslands> ids {};
+    const float turn = fromId > 0 ? parentAngle - 1.25f : juce::Random::getSystemRandom().nextFloat() * 6.2831853f;
+    const float spreadA = fromId > 0 ? 2.5f / (float) (poly::Search::kIslands - 1) : 6.2831853f / (float) poly::Search::kIslands;
 
-    poly::Rng seedRng ((uint64_t) juce::Time::currentTimeMillis() * 2654435761ull ^ (uint64_t) juce::Time::getHighResolutionTicks());
-    std::vector<poly::Features> siblings;
-    std::shared_ptr<poly::Sound> lastParent;
-    poly::Features parentF;
+    auto publish = [&] (bool first)
+    {
+        const juce::ScopedLock sl (lock);
+        if (ep != epoch) return false;
+        for (int i = 0; i < poly::Search::kIslands; ++i)
+        {
+            const auto& isl = search.island (i);
+            const float match = poly::Evaluator::matchPercent (isl.d);
+            if (first)
+            {
+                Node nd; nd.id = nextId++; nd.parent = fromId; nd.gen = parentGen + 1; nd.geno = true;
+                nd.angle = turn + (float) i * spreadA;
+                nodes.push_back (nd);
+                ids[(size_t) i] = nd.id;
+            }
+            if (Node* nd = findLocked (ids[(size_t) i]))
+            {
+                nd->patch = isl.best;
+                nd->match = match;
+                nd->length = 0.2f + 0.75f * match / 100.0f;     // a better match grows a longer branch
+            }
+        }
+        if (first) pruneLocked();
+        return true;
+    };
 
-    for (const auto& spec : job.specs)
+    const double t0 = juce::Time::getMillisecondCounterHiRes();
+    auto elapsed = [&] { return (juce::Time::getMillisecondCounterHiRes() - t0) / 1000.0; };
+    constexpr int kMinRounds = 8, kMaxRounds = 80;
+    const double budget = kAlembicSeconds * 0.85;               // the rest for polishing
+    for (int r = 0; r < kMaxRounds; ++r)
     {
         if (t.threadShouldExit()) return;
-        std::shared_ptr<poly::Sound> parent;
-        { const juce::ScopedLock sl (lock); if (job.epoch != epoch) return; parent = findLocked (spec.parentId); }
-        if (! parent)       // parent was dissolved meanwhile
-        {
-            const juce::ScopedLock sl (lock);
-            if (job.epoch == epoch) pending.fetch_sub (1);
-            continue;
-        }
-
-        poly::Dna dna { spec.seed, spec.chaos };
-        poly::Audio rendered;
-        if (job.restore)
-        {
-            rendered = poly::render (parent->audio, dna, ref);
-        }
-        else
-        {
-            if (parent != lastParent) { parentF = poly::analyse (parent->audio); lastParent = parent; }
-            const float dmin = 0.12f + 0.35f * spec.chaos;
-            float bestScore = -1.0f;
-            for (int attempt = 0; attempt < 4; ++attempt)
-            {
-                const uint32_t seed = (uint32_t) (seedRng.next() >> 20) | 1u;
-                poly::Audio cand = poly::render (parent->audio, { seed, spec.chaos }, ref);
-                const poly::Features f = poly::analyse (cand);
-                float minD = poly::distance (parentF, f) / 0.6f;
-                for (auto& sf : siblings) minD = std::min (minD, poly::distance (sf, f));
-                if (minD > bestScore) { bestScore = minD; dna.seed = seed; rendered = std::move (cand); }
-                if (minD >= dmin) break;
-            }
-            siblings.push_back (poly::analyse (rendered));
-        }
-        auto snd = makeSound (spec.id, spec.parentId, parent->generation + 1, dna, std::move (rendered), parent->hue);
-        publish (std::move (snd), job.epoch);
+        { const juce::ScopedLock sl (lock); if (ep != epoch) return; }
+        if (r >= kMinRounds && elapsed() > budget) break;
+        search.round();
+        if (! publish (r == 0)) return;
+        growProgress.store ((float) std::min (0.85, std::max (elapsed() / kAlembicSeconds, (double) (r + 1) / kMaxRounds * 0.85)));
+        bump();
     }
+    for (float step : { 0.1f, 0.05f, 0.02f })
+    {
+        if (t.threadShouldExit()) return;
+        { const juce::ScopedLock sl (lock); if (ep != epoch) return; }
+        search.polish (step);
+        if (! publish (false)) return;
+        growProgress.store (std::min (0.99f, growProgress.load() + 0.05f));
+        bump();
+    }
+    // the best match becomes the selected sound
+    const juce::ScopedLock sl (lock);
+    if (ep != epoch) return;
+    int best = -1; float bm = -1.0f;
+    for (int id : ids) if (const Node* nd = findLocked (id); nd != nullptr && nd->match > bm) { bm = nd->match; best = id; }
+    if (best > 0) { selected = best; applySelectionLocked(); auditionReq.store (2); }
 }
 
 //==============================================================================
@@ -513,28 +740,33 @@ juce::AudioProcessorEditor* PolymerAudioProcessor::createEditor() { return new P
 void PolymerAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
     auto root = std::make_unique<juce::XmlElement> ("PolymerState");
+    root->setAttribute ("version", 7);
     if (auto params = apvts.copyState().createXml()) root->addChildElement (params.release());
 
     const juce::ScopedLock sl (lock);
     if (exportDirPath.isNotEmpty()) root->setAttribute ("exportDir", exportDirPath);
-    if (! sounds.empty())
+    if (source != nullptr)
     {
-        auto* cloud = root->createNewChildElement ("Cloud");
-        const auto& src = sounds[0]->audio;
-        cloud->setAttribute ("rate", src.sr);
-        cloud->setAttribute ("selected", selected);
-
+        auto* plant = root->createNewChildElement ("Plant");
+        plant->setAttribute ("rate", source->audio.sr);
+        plant->setAttribute ("selected", selected);
         juce::MemoryBlock block = sourceFlac;
-        if (block.getSize() == 0) encodeFlac16 (src, block);
-        cloud->setAttribute ("flac", block.toBase64Encoding());
-        for (auto& s : sounds)
-            if (s->id > 0)
+        if (block.getSize() == 0) encodeFlac16 (source->audio, block);
+        plant->setAttribute ("flac", block.toBase64Encoding());
+        for (auto& nd : nodes)
+            if (nd.id > 0)
             {
-                auto* n = cloud->createNewChildElement ("Node");
-                n->setAttribute ("id", s->id);
-                n->setAttribute ("parent", s->parent);
-                n->setAttribute ("seed", juce::String ((juce::int64) s->dna.seed));
-                n->setAttribute ("chaos", (double) s->dna.chaos);
+                auto* x = plant->createNewChildElement ("Branch");
+                x->setAttribute ("id", nd.id);
+                x->setAttribute ("parent", nd.parent);
+                x->setAttribute ("gen", nd.gen);
+                x->setAttribute ("angle", (double) nd.angle);
+                x->setAttribute ("length", (double) nd.length);
+                x->setAttribute ("match", (double) nd.match);
+                x->setAttribute ("geno", nd.geno);
+                x->setAttribute ("root", (double) nd.patch.root);
+                x->setAttribute ("level", (double) nd.patch.level);
+                x->setAttribute ("genes", genesToString (nd.patch));
             }
     }
     copyXmlToBinary (*root, dest);
@@ -547,44 +779,44 @@ void PolymerAudioProcessor::setStateInformation (const void* data, int size)
 
     if (auto* params = xml->getChildByName (apvts.state.getType()))
         apvts.replaceState (juce::ValueTree::fromXml (*params));
-
     { const juce::ScopedLock sl (lock); exportDirPath = xml->getStringAttribute ("exportDir"); }
 
-    auto* cloud = xml->getChildByName ("Cloud");
-    if (cloud == nullptr) return;
+    // version 6 keeps a "Plant"; older projects kept a "Cloud" of sample variations: only their sample comes back
+    auto* plant = xml->getChildByName ("Plant");
+    if (plant == nullptr) plant = xml->getChildByName ("Cloud");
+    if (plant == nullptr) return;
 
     juce::MemoryBlock block;
-    if (! block.fromBase64Encoding (cloud->getStringAttribute ("flac"))) return;
+    if (! block.fromBase64Encoding (plant->getStringAttribute ("flac"))) return;
     poly::Audio a;
     if (! decodeFlac (block, a)) return;
     setSource (std::move (a), false, &block);
 
-    Job job;
-    int maxId = 0;
     {
         const juce::ScopedLock sl (lock);
-        job.epoch = epoch;
-        job.restore = true;
-        for (auto* n2 : cloud->getChildWithTagNameIterator ("Node"))
+        int maxId = 0;
+        for (auto* x : plant->getChildWithTagNameIterator ("Branch"))
         {
-            Spec sp { n2->getIntAttribute ("id"), n2->getIntAttribute ("parent"),
-                      (uint32_t) n2->getStringAttribute ("seed").getLargeIntValue(), (float) n2->getDoubleAttribute ("chaos") };
-            if (sp.id <= 0) continue;
-            job.specs.push_back (sp);
-            maxId = std::max (maxId, sp.id);
+            Node nd;
+            nd.id = x->getIntAttribute ("id");
+            nd.parent = x->getIntAttribute ("parent");
+            if (nd.id <= 0 || ! genesFromString (x->getStringAttribute ("genes"), nd.patch)) continue;
+            nd.gen = x->getIntAttribute ("gen", 1);
+            nd.angle = (float) x->getDoubleAttribute ("angle");
+            nd.length = (float) juce::jlimit (0.05, 1.0, x->getDoubleAttribute ("length", 0.5));
+            nd.match = (float) x->getDoubleAttribute ("match", -1.0);
+            nd.geno = x->getBoolAttribute ("geno");
+            nd.patch.root = (float) x->getDoubleAttribute ("root");
+            nd.patch.level = (float) juce::jlimit (0.01, 40.0, x->getDoubleAttribute ("level", 1.0));
+            if (findLocked (nd.parent) == nullptr) nd.parent = 0;
+            nodes.push_back (nd);
+            maxId = std::max (maxId, nd.id);
         }
-        std::sort (job.specs.begin(), job.specs.end(), [] (const Spec& x, const Spec& y) { return x.id < y.id; });
         nextId = maxId + 1;
-        wantSelected = cloud->getIntAttribute ("selected", 0);
-        if (wantSelected == 0) wantSelected = -1;
-        pending.store ((int) job.specs.size());
+        selected = plant->getIntAttribute ("selected", 0);
+        applySelectionLocked();
     }
-    if (! job.specs.empty())
-    {
-        const juce::ScopedLock sl (queueLock);
-        jobs.push_back (std::move (job));
-        worker.notify();
-    }
+    bump();
 }
 
 //==============================================================================

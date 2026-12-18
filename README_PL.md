@@ -30,3 +30,39 @@ Folder `Polymer` + plik `.github/workflows/build.yml` w repozytorium, zakładka 
 - **Wariacje zostają w tonacji sampla.** Usunięte: zmiana wysokości (varispeed) i rozciąganie/ściskanie widma. Resonator (comb) stroi się teraz do wykrytej wysokości sampla (jego oktawy); dźwięki bez wyraźnej wysokości (perkusja, szum) go nie dostają. Rozciąganie czasu działa w trybie WSOLA (ziarna w fazie), więc nie zmienia tonu. Wciąż zmieniają się: barwa, rytm, długość, obwiednia, pogłos, filtr, zniekształcenia, układ fragmentów, tremolo/auto-pan.
 - Test `tests/key_test.cpp`: dla dźwięków tonalnych najsilniejszy prążek wariacji pozostaje wysokością sampla (lub jej oktawą/harmoniczną) w ok. 96% wariacji; stary silnik: ok. 46%.
 - Wygląd: fala rozchodząca się od zagranej bąbelki, ramka „oddycha” z głośnością, lekkie pyłki w tle, połysk na bąbelkach i szkle, po najechaniu na bąbelkę pokazuje jej długość.
+
+## Zmiany (wersja 6): jak prostszy Synplant 2 (w v7 "Genopatch" nazywa się ALEMBIC)
+Polymer jest teraz **syntezatorem, który uczy się brzmienia z sampla**, a nie przerabiaczem sampla.
+
+1. Przeciągnij sampla do pola **SAMPLE** (albo kliknij je). Sampel staje się nasionem w kolbie na środku. Kliknięcie kolby gra oryginał.
+2. **GENOPATCH**: wtyczka analizuje sampla (widmo w czasie, obwiednię, szumność, wysokość) i przez ok. 15 s hoduje 6 gałęzi.
+   Każda gałąź to ustawienie syntezatora szukane osobno (algorytm ewolucyjny), które ma brzmieć jak sampel. Gałąź rośnie, gdy dopasowanie się poprawia;
+   po najechaniu widać % dopasowania. Na koniec zaznacza się najlepsza.
+3. **Kliknij liść**: słyszysz go i grasz nim klawiszami MIDI, chromatycznie (C5 = wysokość sampla), z prawdziwą obwiednią (trzymasz klawisz, dźwięk trwa).
+4. **Przeciągnij od liścia (albo od kolby)**, żeby wyhodować nową gałąź, jak w Synplancie: **kierunek** wybiera rodzaj zmiany (bliskie kierunki = podobne dźwięki),
+   **długość** = jak bardzo nowy dźwięk odejdzie od rodzica. Kropkowane kółko pokazuje zasięg.
+5. **MUTATE** wyrasta 6 gałęzi z zaznaczonego liścia; **MUTATION** ustawia, jak daleko.
+6. **DNA** na dole: 6 alchemicznych żywiołów zaznaczonego liścia, zmieniasz je przeciągając w górę/w dół:
+   FIRE (przester, FM, jasność), WATER (rezonans, filtr), AIR (szum, oddech, szerokość), EARTH (sub, dół), SALT (krótki/perkusyjny), MERCURY (ruch, LFO, rozstrojenie).
+7. **GRAB SAMPLE**: przeciągnij do FL; dostajesz zaznaczony dźwięk jako .wav (24 bit; liść jest renderowany na nucie C5). Prawy klik = folder eksportu.
+   **RESET** usuwa gałęzie (sampel zostaje), **NOTE CUT** dotyczy grania samego sampla, **VOLUME** = głośność wyjścia.
+
+Syntezator: 2 oscylatory (sinus > trójkąt > piła > kwadrat) z FM, sub, filtrowany szum, filtr LP/BP/HP z obwiednią, ADSR, obwiednia wysokości, LFO, przester, szerokość stereo.
+Okno skalowalne 75-200 % (rożek w prawym dolnym rogu).
+
+Uwaga: stare projekty Polymera otwierają się z samplem, ale bez dawnej chmury wariacji (to był inny silnik). Trzeba wyhodować roślinę na nowo.
+Parametr "Chaos" nazywa się teraz "Mutation" (to samo ID, automatyka zostaje).
+
+Testy: `cmake -DPOLYMER_BUILD_TESTS=ON`, potem `proc_test sample.wav`, `rt_test sample.wav`, `render_editor sample.wav folder`, `alembic_test`.
+
+## Zmiany (wersja 7): ALEMBIC
+- **ALEMBIC** (dawniej Genopatch) szuka mądrzej: algorytm CMA-ES uczy się, które ustawienia trzeba ruszać razem. Przy tej samej liczbie prób
+  dopasowania w testach: szarpana struna 39% -> 54%, stopa 85% -> 88%, werbel 66% -> 76%, pad 54% -> 60%.
+- Liczy na kilku rdzeniach naraz (6 hodowli równolegle) i ma stały czas, ok. 12 s: szybszy komputer = więcej prób = lepsze dopasowanie.
+- Lepsze porównanie z samplem: atak liczy się podwójnie, osobno porównywane jest, czy dźwięk jest tonalny czy szumowy i jak zmienia się jego jasność; analizowane jest do 2,5 s sampla.
+- Syntezator ma nową **strunę/rezonator** (plucki, struny, dzwony) i drugi filtr (górnoprzepustowy).
+- **Podgląd na żywo**: gdy ciągniesz nową gałąź, słyszysz, jak dźwięk się zmienia; gałąź powstaje po puszczeniu myszy.
+- **Prawy klik na liść**: Play, Distill more from here (Alembic szuka dalej od tego liścia, 6 nowych gałęzi z niego), Grow 6 branches,
+  Keep only this branch, Delete this branch. Prawy klik na kolbę: zagraj sampla / Alembic.
+- Pasek DNA jest schowany (przycisk **DNA** po lewej go wysuwa), roślina ma więcej miejsca.
+- Projekty z v6 otwierają się ze wszystkimi gałęziami (nowe geny są wtedy wyłączone).

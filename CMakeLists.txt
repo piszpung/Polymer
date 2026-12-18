@@ -41,6 +41,8 @@ target_sources(Polymer PRIVATE
     Source/PluginEditor.h
     Source/Sampler.h
     Source/Transmuter.h
+    Source/Synth.h
+    Source/Alembic.h
     Source/Dsp.h)
 
 target_compile_definitions(Polymer PUBLIC
@@ -67,4 +69,7 @@ if(POLYMER_BUILD_TESTS)
         target_compile_definitions(${t} PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_MP3AUDIOFORMAT=1 JUCE_STANDALONE_APPLICATION=1)
         target_link_libraries(${t} PRIVATE juce::juce_audio_processors juce::juce_audio_formats juce::juce_recommended_config_flags)
     endforeach()
+    add_executable(alembic_test tests/alembic_test.cpp)
+    find_package(Threads REQUIRED)
+    target_link_libraries(alembic_test PRIVATE Threads::Threads)
 endif()

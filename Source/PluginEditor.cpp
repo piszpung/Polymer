@@ -1,338 +1,655 @@
 #include "PluginEditor.h"
 
-using juce::Colour;
-using juce::Graphics;
-using juce::Path;
-using juce::Point;
-using juce::Rectangle;
+using namespace polyui;
 
-namespace polyui
-{
 namespace
 {
-juce::Font makeFont (float size, bool bold = false, float kerning = 0.0f)
+juce::Font font (float size, bool bold = false) { return juce::Font (juce::FontOptions (size, bold ? juce::Font::bold : juce::Font::plain)); }
+constexpr float kTau = 6.2831853f;
+
+// palette
+const juce::Colour kBg (0xff03100a), kInk (0xffbfffd6), kDim (0xff5f9a76), kLine (0xff1a3a28);
+const juce::Colour kEmerald (0xff39ff7a), kLime (0xffb4ff3a), kRed (0xffff3a6a), kGlass (0xff7dffa8);
+
+// layout (design pixels)
+const juce::Point<float> kC { 556.0f, 300.0f };                   // the seed
+const juce::Rectangle<float> kPlantArea { 222.0f, 52.0f, 668.0f, 540.0f };
+const juce::Rectangle<float> kSampleBox { 22.0f, 66.0f, 190.0f, 104.0f };
+const juce::Rectangle<float> kGenoBtn { 22.0f, 182.0f, 190.0f, 42.0f };
+const juce::Rectangle<float> kInfo { 22.0f, 232.0f, 190.0f, 50.0f };
+const juce::Rectangle<float> kMutBtn { 22.0f, 292.0f, 190.0f, 34.0f };
+const juce::Rectangle<float> kMutAmt { 22.0f, 334.0f, 190.0f, 22.0f };
+const juce::Rectangle<float> kResetBtn { 22.0f, 372.0f, 92.0f, 24.0f };
+const juce::Rectangle<float> kGateBtn { 120.0f, 372.0f, 92.0f, 24.0f };
+const juce::Rectangle<float> kVolume { 22.0f, 412.0f, 190.0f, 22.0f };
+const juce::Rectangle<float> kGrab { 746.0f, 16.0f, 132.0f, 28.0f };
+const juce::Rectangle<float> kDna { 236.0f, 470.0f, 640.0f, 112.0f };
+const juce::Rectangle<float> kDnaBtn { 22.0f, 446.0f, 190.0f, 30.0f };
+
+juce::Colour elementColour (int i)
 {
-    juce::Font f { juce::FontOptions (size, bold ? juce::Font::bold : juce::Font::plain) };
-    return kerning != 0.0f ? f.withExtraKerningFactor (kerning) : f;
+    static const juce::uint32 c[6] = { 0xffff6a3a, 0xff3ac8ff, 0xffd8f4ff, 0xffd0a85a, 0xfff4f0dc, 0xffb0c4ff };
+    return juce::Colour (c[std::clamp (i, 0, 5)]);
 }
 
-void text (Graphics& g, const juce::String& t, float cx, float cy, float size, Colour c, float kerning = 0.0f, bool bold = false)
+// the alchemical sign of each element, drawn in a box
+void drawElementSign (juce::Graphics& g, int i, juce::Rectangle<float> r, juce::Colour c)
 {
-    g.setColour (c);
-    g.setFont (makeFont (size, bold, kerning));
-    g.drawText (t, Rectangle<float> (cx - 320.0f, cy - size, 640.0f, size * 2.0f), juce::Justification::centred, false);
-}
-
-void textL (Graphics& g, const juce::String& t, float x, float cy, float size, Colour c, float kerning = 0.0f, bool bold = false)
-{
-    g.setColour (c);
-    g.setFont (makeFont (size, bold, kerning));
-    g.drawText (t, Rectangle<float> (x, cy - size, 640.0f, size * 2.0f), juce::Justification::centredLeft, false);
-}
-
-float easeOutBack (float x)
-{
-    x = std::clamp (x, 0.0f, 1.0f);
-    const float c1 = 1.70158f, c3 = c1 + 1.0f;
-    return 1.0f + c3 * std::pow (x - 1.0f, 3.0f) + c1 * std::pow (x - 1.0f, 2.0f);
-}
-
-const Colour kCloud { 54, 255, 120 };      // neon green: cloud, potion, frame
-const Colour kGreen { 40, 235, 92 };
-const Colour kLime  { 206, 244, 40 };      // flask outline, transmute label
-const Colour kMint  { 130, 255, 175 };     // light green: captions, small details
-const Colour kPink  { 255, 44, 96 };       // chaos / red accents
-
-// Variations come in shades of red / bordeaux. `t` (0..1) is the variation's colour position: it moves hue a little
-// (crimson <-> orange-red) and brightness / saturation a lot (bordeaux <-> bright red). Close t = related colours.
-Colour orbColour (float t, float alpha = 1.0f)
-{
-    t = std::clamp (t, 0.0f, 1.0f);
-    const float twoPi = juce::MathConstants<float>::twoPi;
-    const float H = std::fmod (0.955f + 0.10f * t, 1.0f);
-    const float S = std::clamp (0.85f + 0.15f * std::sin (twoPi * t * 1.7f + 1.0f), 0.72f, 1.0f);
-    const float V = std::clamp (0.78f + 0.22f * std::sin (twoPi * t * 2.3f), 0.5f, 1.0f);
-    return Colour::fromHSV (H, S, V, alpha);
-}
-
-// soft glow = a few strokes of decreasing width / increasing opacity
-void glowStroke (Graphics& g, const Path& p, Colour c, float width, float alpha)
-{
-    const float w[4] = { width * 6.0f, width * 3.4f, width * 1.9f, width };
-    const float a[4] = { 0.05f, 0.09f, 0.18f, 1.0f };
-    for (int i = 0; i < 4; ++i)
+    const float cx = r.getCentreX(), cy = r.getCentreY(), s = r.getHeight() * 0.5f;
+    juce::Path p;
+    auto tri = [&] (bool up) { const float d = up ? -1.0f : 1.0f; p.addTriangle (cx, cy + d * s, cx - s * 0.95f, cy - d * s * 0.7f, cx + s * 0.95f, cy - d * s * 0.7f); };
+    switch (i)
     {
-        g.setColour (c.withMultipliedAlpha (a[i] * alpha));
-        g.strokePath (p, juce::PathStrokeType (w[i], juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        case 0: tri (true); break;                                                                    // fire
+        case 1: tri (false); break;                                                                   // water
+        case 2: tri (true); p.startNewSubPath (cx - s * 0.75f, cy + s * 0.05f); p.lineTo (cx + s * 0.75f, cy + s * 0.05f); break;   // air
+        case 3: tri (false); p.startNewSubPath (cx - s * 0.75f, cy - s * 0.05f); p.lineTo (cx + s * 0.75f, cy - s * 0.05f); break;  // earth
+        case 4: p.addEllipse (cx - s * 0.8f, cy - s * 0.8f, s * 1.6f, s * 1.6f); p.startNewSubPath (cx - s * 0.8f, cy); p.lineTo (cx + s * 0.8f, cy); break; // salt
+        default:                                                                                      // mercury
+            p.addEllipse (cx - s * 0.45f, cy - s * 0.55f, s * 0.9f, s * 0.9f);
+            p.addCentredArc (cx, cy - s * 0.85f, s * 0.5f, s * 0.35f, 0.0f, kTau * 0.25f, kTau * 0.75f, true);
+            p.startNewSubPath (cx, cy + s * 0.35f); p.lineTo (cx, cy + s);
+            p.startNewSubPath (cx - s * 0.3f, cy + s * 0.7f); p.lineTo (cx + s * 0.3f, cy + s * 0.7f);
+            break;
     }
+    g.setColour (c); g.strokePath (p, juce::PathStrokeType (1.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 }
 
-// thin horizontal line that fades out at both ends
-void fadeLine (Graphics& g, float x0, float x1, float y, Colour c, float alpha = 0.5f)
+void glow (juce::Graphics& g, juce::Point<float> p, float r, juce::Colour c, float a)
 {
-    juce::ColourGradient gr (c.withAlpha (0.0f), x0, y, c.withAlpha (0.0f), x1, y, false);
-    gr.addColour (0.5, c.withAlpha (alpha));
-    g.setGradientFill (gr);
-    g.fillRect (Rectangle<float> (x0, y - 0.5f, x1 - x0, 1.0f));
+    const float R = r * 3.0f;
+    juce::ColourGradient gr (c.withAlpha (std::min (1.0f, 0.32f * a)), p.x, p.y, c.withAlpha (0.0f), p.x + R, p.y, true);
+    gr.addColour (0.35, c.withAlpha (std::min (1.0f, 0.12f * a)));
+    g.setGradientFill (gr); g.fillEllipse (p.x - R, p.y - R, 2.0f * R, 2.0f * R);
 }
 
-Point<float> bezier (Point<float> p0, Point<float> c1, Point<float> c2, Point<float> p3, float t)
+void pill (juce::Graphics& g, juce::Rectangle<float> r, const juce::String& text, bool filled, bool hot, float fill = -1.0f)
 {
-    const float u = 1.0f - t;
-    return p0 * (u * u * u) + c1 * (3.0f * u * u * t) + c2 * (3.0f * u * t * t) + p3 * (t * t * t);
+    const float rad = r.getHeight() * 0.5f;
+    if (filled)
+    {
+        glow (g, r.getCentre(), r.getHeight() * 0.45f, kEmerald, hot ? 0.9f : 0.5f);
+        g.setColour (kEmerald.withAlpha (hot ? 1.0f : 0.9f)); g.fillRoundedRectangle (r, rad);
+        g.setColour (kBg); g.setFont (font (13.0f, true).withExtraKerningFactor (0.18f));
+        g.drawText (text, r, juce::Justification::centred, false);
+        return;
+    }
+    if (fill >= 0.0f)   // progress
+    {
+        g.setColour (kEmerald.withAlpha (0.12f)); g.fillRoundedRectangle (r, rad);
+        juce::Graphics::ScopedSaveState s (g);
+        g.reduceClipRegion (r.withWidth (r.getWidth() * std::clamp (fill, 0.0f, 1.0f)).toNearestInt());
+        g.setColour (kEmerald.withAlpha (0.55f)); g.fillRoundedRectangle (r, rad);
+    }
+    g.setColour ((hot ? kInk : kEmerald).withAlpha (hot ? 0.9f : 0.6f)); g.drawRoundedRectangle (r.reduced (0.5f), rad, 1.2f);
+    g.setColour (kInk.withAlpha (hot ? 1.0f : 0.85f)); g.setFont (font (11.5f, true).withExtraKerningFactor (0.16f));
+    g.drawText (text, r, juce::Justification::centred, false);
 }
 
-// ---- layout (design units) ---------------------------------------------------------------
-const Rectangle<float> kFrame { 84.0f, 40.0f, 392.0f, 372.0f };
-const Point<float> kNeck { 280.0f, 328.0f };                 // mouth of the vial
-const Point<float> kCloudCentre { 280.0f, 192.0f };
-const Rectangle<float> kGrab { 46.0f, 425.0f, 157.0f, 40.0f };
-const Rectangle<float> kDropZone { 38.0f, 516.0f, 175.0f, 72.0f };
-// the vial is drawn in its own local coordinates (centre x 512, mouth y 320, base y 404) and moved/scaled into place
-const juce::AffineTransform kVialMove = juce::AffineTransform::scale (0.86f, 0.86f, 512.0f, 404.0f).followedBy (juce::AffineTransform::translation (-232.0f, -4.0f));
-constexpr float kLiquidMax = 0.55f;
-constexpr int kFlyers = 12;
+uint32_t hashId (int id) { uint32_t x = (uint32_t) id * 2654435761u; x ^= x >> 15; x *= 2246822519u; x ^= x >> 13; return x; }
 } // namespace
 
 //==============================================================================
-// Look and feel
-//==============================================================================
-void LookAndFeel::drawRotarySlider (Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, juce::Slider& s)
+Main::Main (PolymerAudioProcessor& p) : proc (p)
 {
-    const float size = (float) std::min (w, h);
-    const Point<float> c ((float) x + (float) w * 0.5f, (float) y + (float) h * 0.5f);
-    const float u = size / 80.0f, R = 31.0f * u;
-    const float ang = a0 + pos * (a1 - a0);
-    const bool hot = s.isMouseOverOrDragging();
+    setOpaque (true);
+    for (int i = 0; i < 40; ++i) motes.push_back ({ rnd.nextFloat() * kW, rnd.nextFloat() * kH, 4.0f + rnd.nextFloat() * 10.0f, 0.6f + rnd.nextFloat() * 1.2f, 0.1f + rnd.nextFloat() * 0.35f });
+}
+Main::~Main() = default;
 
-    Path track;
-    track.addCentredArc (c.x, c.y, R + 5.5f * u, R + 5.5f * u, 0.0f, a0, a1, true);
-    g.setColour (Colour (70, 10, 26));
-    g.strokePath (track, juce::PathStrokeType (3.0f * u, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-
-    Path val;
-    val.addCentredArc (c.x, c.y, R + 5.5f * u, R + 5.5f * u, 0.0f, a0, std::max (a0 + 0.001f, ang), true);
-    glowStroke (g, val, kPink, 3.0f * u, hot ? 1.0f : 0.88f);
-
-    juce::ColourGradient body (Colour (192, 26, 54), c.x - R * 0.35f, c.y - R * 0.55f, Colour (52, 3, 12), c.x + R * 0.6f, c.y + R * 0.8f, true);
-    g.setGradientFill (body);
-    g.fillEllipse (c.x - R, c.y - R, 2.0f * R, 2.0f * R);
-    g.setColour (Colour (20, 2, 6).withAlpha (0.9f));
-    g.drawEllipse (c.x - R, c.y - R, 2.0f * R, 2.0f * R, 1.6f * u);
-    g.setColour (juce::Colours::white.withAlpha (0.14f));
-    g.fillEllipse (c.x - R * 0.62f, c.y - R * 0.9f, R * 1.1f, R * 0.5f);
-
-    const Point<float> dir (std::sin (ang), -std::cos (ang));
-    juce::Line<float> ptr (c + dir * (R * 0.22f), c + dir * (R * 0.84f));
-    g.setColour (Colour (255, 226, 230));
-    g.drawLine (ptr, 2.6f * u);
+juce::Colour Main::leafColour (float heat) const
+{
+    heat = std::clamp (0.5f + 1.7f * (heat - 0.5f), 0.0f, 1.0f);   // spread the colours a little more
+    return heat < 0.5f ? kEmerald.interpolatedWith (kLime, heat * 2.0f) : kLime.interpolatedWith (kRed, (heat - 0.5f) * 2.0f);
 }
 
-void LookAndFeel::drawToggleButton (Graphics& g, juce::ToggleButton& b, bool hot, bool)
+void Main::sync()
 {
-    const float w = (float) b.getWidth(), h = (float) b.getHeight(), u = h / 28.0f;
-    const bool on = b.getToggleState();
-    g.setColour (kGreen.withAlpha (hot ? 0.55f : 0.30f));
-    g.drawRoundedRectangle (Rectangle<float> (0.5f, 0.5f, w - 1.0f, h - 1.0f), h * 0.5f, 1.0f);
-
-    const Point<float> c (14.0f * u, h * 0.5f);
-    if (on)
+    const int pv = proc.getPlantVersion();
+    if (proc.getSampleVersion() != lastSampleVersion)
     {
-        juce::ColourGradient glow (kCloud.withAlpha (0.55f), c.x, c.y, kCloud.withAlpha (0.0f), c.x + 11.0f * u, c.y, true);
-        g.setGradientFill (glow);
-        g.fillEllipse (c.x - 11.0f * u, c.y - 11.0f * u, 22.0f * u, 22.0f * u);
+        lastSampleVersion = proc.getSampleVersion();
+        peaks = proc.getPeaks();
+        hasSource = proc.hasSource();
+        shownLen.clear();
     }
-    g.setColour (on ? kCloud : Colour (14, 74, 36));
-    g.fillEllipse (c.x - 5.0f * u, c.y - 5.0f * u, 10.0f * u, 10.0f * u);
-    g.setColour (kMint.withAlpha (hot ? 0.9f : 0.6f));
-    g.drawEllipse (c.x - 6.5f * u, c.y - 6.5f * u, 13.0f * u, 13.0f * u, 1.1f * u);
-    g.setColour (kMint.withAlpha (on ? 0.98f : (hot ? 0.85f : 0.7f)));
-    g.setFont (makeFont (11.0f * u, false, 0.1f));
-    g.drawText (b.getButtonText(), Rectangle<float> (28.0f * u, 0.0f, w - 28.0f * u, h), juce::Justification::centredLeft, false);
+    if (pv == lastPlantVersion) return;
+    lastPlantVersion = pv;
+    const auto nv = proc.getNodes();
+    selectedId = proc.getSelected();
+    genes = proc.getElements (selectedId);
+    leaves.clear();
+    for (auto& n : nv)
+    {
+        Leaf l; l.id = n.id; l.parent = n.parent; l.gen = n.generation; l.angle = n.angle; l.length = n.length;
+        l.heat = n.heat; l.match = n.match; l.geno = n.genopatch;
+        auto it = shownLen.find (n.id);
+        l.shown = it != shownLen.end() ? it->second : 0.0f;
+        l.curl = ((float) (hashId (n.id) & 1023) / 1023.0f - 0.5f) * 0.9f;
+        leaves.push_back (l);
+    }
+    // forget animation state of branches that are gone
+    for (auto it = shownLen.begin(); it != shownLen.end();)
+    {
+        bool found = false; for (auto& l : leaves) if (l.id == it->first) { found = true; break; }
+        it = found ? std::next (it) : shownLen.erase (it);
+    }
+}
+
+juce::Point<float> Main::posOf (int id) const
+{
+    if (id <= 0) return kC;
+    for (auto& l : leaves) if (l.id == id) return l.tip;
+    return kC;
+}
+
+void Main::layoutLeaves()
+{
+    for (auto& l : leaves)   // creation order: parents come first
+    {
+        l.base = posOf (l.parent);
+        const float len = l.shown * branchLen (l.gen);
+        l.tip = l.base + juce::Point<float> (std::cos (l.angle), std::sin (l.angle)) * len;
+    }
+}
+
+void Main::advance (float dt)
+{
+    time += dt;
+    sync();
+    growing = proc.isGrowing();
+    progress = proc.getGrowProgress();
+    for (auto& l : leaves)
+    {
+        l.shown += (l.length - l.shown) * std::min (1.0f, dt * (growing ? 2.5f : 5.0f));
+        shownLen[l.id] = l.shown;
+        l.flash = std::max (0.0f, l.flash - dt * 1.6f);
+    }
+    layoutLeaves();
+    if (proc.getTriggerCount() != lastTrigger)
+    {
+        lastTrigger = proc.getTriggerCount();
+        const int id = proc.getLastTriggerId();
+        if (id == 0) seedFlash = 1.0f;
+        for (auto& l : leaves) if (l.id == id) l.flash = 1.0f;
+    }
+    seedFlash = std::max (0.0f, seedFlash - dt * 1.6f);
+    dnaAnim += ((dnaOpen ? 1.0f : 0.0f) - dnaAnim) * std::min (1.0f, dt * 10.0f);
+    errorTimer = std::max (0.0f, errorTimer - dt);
+    level += (std::min (1.0f, proc.takeOutputPeak()) - level) * 0.25f;
+    for (auto& m : motes) { m.y -= m.vy * dt; if (m.y < 40.0f) { m.y = (float) kH - 120.0f; m.x = rnd.nextFloat() * kW; } }
+    repaint();
 }
 
 //==============================================================================
-// Backdrop
-//==============================================================================
-void Backdrop::paint (Graphics& g)
+void Main::paint (juce::Graphics& g)
 {
-    const auto b = getLocalBounds().toFloat();
-    const float K = b.getWidth() / kW;
-    g.fillAll (Colour (0, 0, 0));
-    g.addTransform (juce::AffineTransform::scale (K));
+    drawBackground (g);
+    drawHeader (g);
+    drawPlant (g);
+    drawSeed (g);
+    drawLeftPanel (g);
+    if (dnaAnim > 0.01f) drawDna (g);
+}
 
-    // neon title, top left
-    for (float r : { 5.0f, 3.2f, 1.8f })
-        for (int i = 0; i < 8; ++i)
+void Main::drawBackground (juce::Graphics& g)
+{
+    g.fillAll (kBg);
+    const float pulse = 0.85f + 0.15f * std::sin (time * 0.9f) + 0.4f * level;
+    g.setGradientFill (juce::ColourGradient (juce::Colour (0xff0f3f25).withMultipliedBrightness (pulse), kC.x, kC.y,
+                                             kBg.withAlpha (0.0f), kC.x + 340.0f, kC.y, true));
+    g.fillRect (getLocalBounds());
+    for (auto& m : motes) { g.setColour (kEmerald.withAlpha (m.a * 0.6f)); g.fillEllipse (m.x, m.y, m.r, m.r); }
+}
+
+void Main::drawHeader (juce::Graphics& g)
+{
+    g.setColour (kInk); g.setFont (font (20.0f, true).withExtraKerningFactor (0.42f));
+    g.drawText ("POLYMER", juce::Rectangle<float> (22.0f, 14.0f, 220.0f, 30.0f), juce::Justification::centredLeft, false);
+    g.setColour (kDim); g.setFont (font (10.0f, true).withExtraKerningFactor (0.3f));
+    g.drawText ("ALEMBIC SAMPLER", juce::Rectangle<float> (196.0f, 22.0f, 200.0f, 14.0f), juce::Justification::centredLeft, false);
+    pill (g, kGrab, "GRAB SAMPLE", false, hoverCtl == cGrab && hasSource);
+}
+
+void Main::drawLeftPanel (juce::Graphics& g)
+{
+    // sample box
+    const bool hot = dragHover || hoverCtl == cSampleBox;
+    g.setColour (juce::Colour (0xff06180f)); g.fillRoundedRectangle (kSampleBox, 10.0f);
+    g.setColour ((hot ? kEmerald : kLine.brighter (0.4f)).withAlpha (hot ? 0.9f : 1.0f)); g.drawRoundedRectangle (kSampleBox.reduced (0.5f), 10.0f, hot ? 1.6f : 1.0f);
+    g.setColour (kDim); g.setFont (font (9.5f, true).withExtraKerningFactor (0.3f));
+    g.drawText ("SAMPLE", kSampleBox.reduced (12.0f, 8.0f).withHeight (12.0f), juce::Justification::centredLeft, false);
+    const auto wave = kSampleBox.reduced (12.0f, 26.0f).translated (0.0f, 4.0f);
+    if (hasSource && ! peaks.empty())
+    {
+        juce::Path p;
+        const float mid = wave.getCentreY(), hh = wave.getHeight() * 0.5f;
+        for (size_t i = 0; i < peaks.size(); ++i)
         {
-            const float a = (float) i * juce::MathConstants<float>::pi * 0.25f;
-            textL (g, "Polymer", 24.0f + std::cos (a) * r, 21.0f + std::sin (a) * r, 23.0f, kGreen.withAlpha (0.05f), 0.08f);
+            const float x = wave.getX() + wave.getWidth() * (float) i / (float) (peaks.size() - 1);
+            const float h = std::max (0.6f, std::min (1.0f, peaks[i]) * hh);
+            p.addRectangle (x, mid - h, std::max (0.8f, wave.getWidth() / (float) peaks.size() - 0.3f), 2.0f * h);
         }
-    textL (g, "Polymer", 24.0f, 21.0f, 23.0f, Colour (150, 255, 180), 0.08f);
-
-    // lines flanking the status text
-    fadeLine (g, 112.0f, 152.0f, 18.0f, kGreen, 0.55f);
-    fadeLine (g, 412.0f, 532.0f, 18.0f, kGreen, 0.55f);
-
-    // drop sample label with its lines
-    text (g, "drop sample", 125.0f, 500.0f, 13.0f, kMint, 0.06f);
-    fadeLine (g, 28.0f, 80.0f, 500.0f, kGreen, 0.6f);
-    fadeLine (g, 170.0f, 222.0f, 500.0f, kGreen, 0.6f);
-
-    text (g, "transmute", 289.0f, 604.0f, 13.0f, Colour (196, 236, 90), 0.06f);
-    text (g, "chaos", 429.0f, 589.0f, 13.0f, kPink, 0.06f);
-    text (g, "reset", 505.0f, 584.0f, 11.0f, kMint.withAlpha (0.75f), 0.05f);
-
-    // bottom divider with three glowing spots
-    fadeLine (g, 30.0f, 530.0f, 624.0f, kGreen, 0.35f);
-    for (const auto& s : { std::make_pair (129.0f, kGreen), std::make_pair (289.0f, kLime), std::make_pair (429.0f, kPink) })
+        g.setColour (kEmerald.withAlpha (0.25f + 0.6f * seedFlash)); g.fillPath (p);
+        g.setColour (kEmerald.withAlpha (0.9f)); g.fillRect (wave.getX(), mid - 0.5f, wave.getWidth(), 1.0f);
+        g.setColour (kInk.withAlpha (0.8f)); g.setFont (font (10.5f));
+        g.drawText (fileName.isNotEmpty() ? fileName : juce::String ("sample"), kSampleBox.reduced (12.0f, 8.0f).removeFromBottom (13.0f), juce::Justification::centredLeft, true);
+    }
+    else
     {
-        juce::ColourGradient gl (s.second.withAlpha (0.8f), s.first, 624.0f, s.second.withAlpha (0.0f), s.first + 26.0f, 624.0f, true);
-        g.setGradientFill (gl);
-        g.fillEllipse (s.first - 26.0f, 624.0f - 3.0f, 52.0f, 6.0f);
+        g.setColour (kInk.withAlpha (0.75f)); g.setFont (font (12.0f, true));
+        g.drawText ("Drop a sample here", wave, juce::Justification::centred, false);
+        g.setColour (kDim); g.setFont (font (10.0f));
+        g.drawText ("or click to browse", wave.translated (0.0f, 16.0f), juce::Justification::centred, false);
+    }
+
+    // Genopatch
+    if (growing) pill (g, kGenoBtn, "DISTILLING  " + juce::String (juce::roundToInt (progress * 100.0f)) + " %", false, false, progress);
+    else pill (g, kGenoBtn, "ALEMBIC", true, hoverCtl == cGenopatch);
+
+    // what is selected
+    g.setColour (kInk); g.setFont (font (12.0f, true).withExtraKerningFactor (0.1f));
+    juce::String a, b;
+    if (errorTimer > 0.0f) { a = "No sample yet"; b = "Drop one into the box above."; }
+    else if (selectedId == 0) { a = hasSource ? "SEED" : "EMPTY FLASK"; b = hasSource ? "The original sample" : "Load a sample to begin"; }
+    else
+    {
+        for (auto& l : leaves) if (l.id == selectedId)
+        {
+            a = (l.geno ? "ALEMBIC BRANCH" : "BRANCH ") + (l.geno ? juce::String() : juce::String (l.id));
+            b = "Generation " + juce::String (l.gen) + (l.match >= 0.0f ? "   Match " + juce::String (juce::roundToInt (l.match)) + " %" : juce::String());
+        }
+    }
+    g.drawText (a, kInfo.withHeight (18.0f), juce::Justification::centredLeft, false);
+    g.setColour (kDim); g.setFont (font (11.0f));
+    g.drawText (b, kInfo.withTrimmedTop (18.0f).withHeight (16.0f), juce::Justification::centredLeft, false);
+
+    // mutate + amount
+    pill (g, kMutBtn, "MUTATE", false, hoverCtl == cMutate);
+    auto bar = [&] (juce::Rectangle<float> r, const juce::String& name, const juce::String& value, float frac, bool h)
+    {
+        g.setColour (kDim); g.setFont (font (9.5f, true).withExtraKerningFactor (0.25f));
+        g.drawText (name, r.withHeight (11.0f), juce::Justification::centredLeft, false);
+        g.setColour (kInk.withAlpha (h ? 1.0f : 0.8f)); g.drawText (value, r.withHeight (11.0f), juce::Justification::centredRight, false);
+        const auto t = juce::Rectangle<float> (r.getX(), r.getBottom() - 5.0f, r.getWidth(), 3.0f);
+        g.setColour (kLine.brighter (0.3f)); g.fillRoundedRectangle (t, 1.5f);
+        g.setColour (kEmerald); g.fillRoundedRectangle (t.withWidth (t.getWidth() * std::clamp (frac, 0.0f, 1.0f)), 1.5f);
+        g.fillEllipse (t.getX() + t.getWidth() * std::clamp (frac, 0.0f, 1.0f) - 4.5f, t.getCentreY() - 4.5f, 9.0f, 9.0f);
+    };
+    const float mut = proc.apvts.getRawParameterValue ("chaos")->load();
+    bar (kMutAmt, "MUTATION", juce::String (juce::roundToInt (mut)) + " %", mut / 100.0f, hoverCtl == cMutAmount);
+    const float vol = proc.apvts.getRawParameterValue ("volume")->load();
+    bar (kVolume, "VOLUME", juce::String (vol, 1) + " dB", (vol + 24.0f) / 30.0f, hoverCtl == cVolume);
+
+    pill (g, kResetBtn, "RESET", false, hoverCtl == cReset);
+    const bool gate = proc.apvts.getRawParameterValue ("gate")->load() > 0.5f;
+    if (gate) { g.setColour (kEmerald.withAlpha (0.2f)); g.fillRoundedRectangle (kGateBtn, kGateBtn.getHeight() * 0.5f); }
+    pill (g, kGateBtn, "NOTE CUT", false, hoverCtl == cGate || gate);
+
+    // hint
+    g.setColour (kDim.withAlpha (0.9f)); g.setFont (font (10.0f));
+    g.drawFittedText ("Drag from a leaf to grow a branch: its direction picks the change, its length how far it goes. Right-click a leaf for more.",
+                      juce::Rectangle<int> (22, 492, 190, 60), juce::Justification::topLeft, 4);
+    if (dnaOpen) { g.setColour (kEmerald.withAlpha (0.2f)); g.fillRoundedRectangle (kDnaBtn, kDnaBtn.getHeight() * 0.5f); }
+    pill (g, kDnaBtn, dnaOpen ? "HIDE DNA" : "DNA", false, hoverCtl == cDna || dnaOpen);
+}
+
+void Main::drawPlant (juce::Graphics& g)
+{
+    juce::Graphics::ScopedSaveState ss (g);
+    g.reduceClipRegion (kPlantArea.toNearestInt());
+
+    // guide rings: how far a branch can reach
+    for (int k = 1; k <= 3; ++k)
+    {
+        const float r = branchLen (1) * (float) k / 3.0f;
+        juce::Path ring; ring.addEllipse (kC.x - r, kC.y - r, 2 * r, 2 * r);
+        juce::Path dashed; const float dl[] = { 1.5f, 6.0f };
+        juce::PathStrokeType (1.0f).createDashedStroke (dashed, ring, dl, 2);
+        g.setColour (kEmerald.withAlpha (0.16f)); g.fillPath (dashed);
+    }
+
+    auto stem = [&] (juce::Point<float> a, juce::Point<float> b, float curl, float w, juce::Colour c)
+    {
+        const auto d = b - a;
+        const juce::Point<float> nrm (-d.y, d.x);
+        const auto ctl = a + d * 0.5f + nrm * curl * 0.35f;
+        juce::Path p; p.startNewSubPath (a); p.quadraticTo (ctl, b);
+        g.setColour (c.withAlpha (0.18f)); g.strokePath (p, juce::PathStrokeType (w * 3.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.setColour (c); g.strokePath (p, juce::PathStrokeType (w, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    };
+
+    // stems first, then leaves on top
+    for (auto& l : leaves)
+        stem (l.base, l.tip, l.curl, std::max (1.0f, 2.2f - 0.4f * (float) (l.gen - 1)), kGlass.withAlpha (0.85f));
+
+    for (auto& l : leaves)
+    {
+        const bool sel = l.id == selectedId, hov = l.id == hoverNode;
+        const auto c = leafColour (l.heat);
+        const float sz = (8.0f - 1.2f * (float) std::min (3, l.gen - 1)) * (0.4f + 0.6f * std::min (1.0f, l.shown / std::max (0.05f, l.length)));
+        glow (g, l.tip, sz * 1.3f, c, 1.5f + 1.5f * l.flash + (sel ? 1.0f : 0.0f));
+        // a leaf pointing along the branch
+        const float dx = std::cos (l.angle), dy = std::sin (l.angle);
+        const auto ctr = l.tip + juce::Point<float> (dx, dy) * sz * 0.9f;
+        juce::Path leaf; leaf.addEllipse (-sz * 1.35f, -sz * 0.6f, sz * 2.7f, sz * 1.2f);
+        leaf.applyTransform (juce::AffineTransform::rotation (l.angle).translated (ctr));
+        g.setColour (c.interpolatedWith (juce::Colours::white, 0.35f * l.flash)); g.fillPath (leaf);
+        g.setColour (juce::Colours::black.withAlpha (0.35f));
+        g.drawLine (l.tip.x, l.tip.y, ctr.x + dx * sz * 1.1f, ctr.y + dy * sz * 1.1f, 0.8f);
+        if (sel || hov)
+        {
+            g.setColour (juce::Colours::white.withAlpha (sel ? 0.95f : 0.5f));
+            g.drawEllipse (ctr.x - sz * 1.9f, ctr.y - sz * 1.9f, sz * 3.8f, sz * 3.8f, sel ? 1.4f : 1.0f);
+        }
+        if (hov && l.match >= 0.0f)
+        {
+            g.setColour (kInk); g.setFont (font (10.5f, true));
+            g.drawText (juce::String (juce::roundToInt (l.match)) + " %", juce::Rectangle<float> (ctr.x - 30.0f, ctr.y - sz * 2.0f - 16.0f, 60.0f, 13.0f), juce::Justification::centred, false);
+        }
+    }
+
+    // the branch being dragged out
+    if (dragging && dragFrom >= 0)
+    {
+        const auto a = posOf (dragFrom);
+        int gen = 1; for (auto& l : leaves) if (l.id == dragFrom) gen = l.gen + 1;
+        const float r = branchLen (gen) * dragLength;
+        const auto b = a + juce::Point<float> (std::cos (dragAngle), std::sin (dragAngle)) * r;
+        juce::Path ring; ring.addEllipse (a.x - r, a.y - r, 2 * r, 2 * r);
+        juce::Path dashed; const float dl[] = { 3.0f, 5.0f };
+        juce::PathStrokeType (1.0f).createDashedStroke (dashed, ring, dl, 2);
+        g.setColour (kInk.withAlpha (0.35f)); g.fillPath (dashed);
+        stem (a, b, 0.0f, 1.6f, kInk.withAlpha (0.8f));
+        glow (g, b, 6.0f, kInk, 1.0f);
+        g.setColour (kInk); g.fillEllipse (b.x - 4.0f, b.y - 4.0f, 8.0f, 8.0f);
+        g.setFont (font (11.0f, true));
+        g.drawText (juce::String (juce::roundToInt (dragLength * 100.0f)) + " %", juce::Rectangle<float> (b.x - 30.0f, b.y - 24.0f, 60.0f, 13.0f), juce::Justification::centred, false);
+    }
+
+    // status line
+    g.setColour (kDim); g.setFont (font (11.0f, true).withExtraKerningFactor (0.12f));
+    juce::String s;
+    if (! hasSource) s = "DROP A SAMPLE TO PLANT A SEED";
+    else if (growing) s = "THE ALEMBIC IS DISTILLING SOUNDS THAT RESEMBLE YOUR SAMPLE";
+    else if (leaves.empty()) s = "PRESS ALEMBIC, OR DRAG FROM THE SEED TO GROW A BRANCH";
+    if (dnaAnim < 0.5f) g.drawText (s, juce::Rectangle<float> (kPlantArea.getX(), kPlantArea.getBottom() - 28.0f, kPlantArea.getWidth(), 14.0f), juce::Justification::centred, false);
+}
+
+void Main::drawSeed (juce::Graphics& g)
+{
+    // a round-bottom flask seen from the front; the liquid glows with the sample
+    const float r = 20.0f;
+    const bool sel = selectedId == 0, hov = hoverNode == 0;
+    glow (g, kC, r, kEmerald, (hasSource ? 0.9f : 0.3f) + seedFlash * 1.2f + (sel ? 0.4f : 0.0f));
+    juce::Path flask;
+    flask.addEllipse (kC.x - r, kC.y - r, 2 * r, 2 * r);
+    juce::Path neck; neck.addRoundedRectangle (kC.x - 6.0f, kC.y - r - 16.0f, 12.0f, 20.0f, 3.0f);
+    g.setColour (juce::Colour (0xff0b2a18)); g.fillPath (flask); g.fillPath (neck);
+    if (hasSource)
+    {
+        juce::Graphics::ScopedSaveState s (g);
+        g.reduceClipRegion (flask);
+        const float lv = kC.y - r * (0.1f + 0.05f * std::sin (time * 2.0f));
+        juce::Path liquid;
+        liquid.startNewSubPath (kC.x - r, lv);
+        for (int i = 0; i <= 16; ++i) { const float x = kC.x - r + 2.0f * r * (float) i / 16.0f; liquid.lineTo (x, lv + 2.0f * std::sin (time * 3.0f + (float) i * 0.7f)); }
+        liquid.lineTo (kC.x + r, kC.y + r); liquid.lineTo (kC.x - r, kC.y + r); liquid.closeSubPath();
+        g.setColour (kEmerald.interpolatedWith (juce::Colours::white, 0.3f * seedFlash)); g.fillPath (liquid);
+        for (int i = 0; i < 4; ++i)
+        {
+            const float ph = std::fmod (time * 0.6f + (float) i * 0.27f, 1.0f);
+            g.setColour (juce::Colours::white.withAlpha (0.5f * (1.0f - ph)));
+            g.fillEllipse (kC.x - 8.0f + (float) (i * 5), kC.y + r * 0.8f - ph * r * 1.2f, 3.0f, 3.0f);
+        }
+    }
+    g.setColour (kGlass.withAlpha (sel || hov ? 1.0f : 0.8f));
+    g.strokePath (flask, juce::PathStrokeType (1.6f)); g.strokePath (neck, juce::PathStrokeType (1.4f));
+    g.setColour (juce::Colours::white.withAlpha (0.55f)); g.fillEllipse (kC.x - r * 0.55f, kC.y - r * 0.6f, 5.0f, 5.0f);
+    if (sel) { g.setColour (juce::Colours::white.withAlpha (0.8f)); g.drawEllipse (kC.x - r - 6.0f, kC.y - r - 6.0f, 2 * r + 12.0f, 2 * r + 12.0f, 1.2f); }
+}
+
+void Main::drawDna (juce::Graphics& g)
+{
+    juce::Graphics::ScopedSaveState ss (g);
+    g.setOpacity (dnaAnim);
+    g.addTransform (juce::AffineTransform::translation (0.0f, (1.0f - dnaAnim) * 24.0f));
+    g.setColour (juce::Colour (0xf206180f)); g.fillRoundedRectangle (kDna, 12.0f);
+    g.setColour (kLine.brighter (0.2f)); g.drawRoundedRectangle (kDna.reduced (0.5f), 12.0f, 1.0f);
+    const bool editable = selectedId > 0 && ! growing;
+    const float cw = kDna.getWidth() / (float) poly::kNumElements;
+    for (int i = 0; i < poly::kNumElements; ++i)
+    {
+        const auto col = juce::Rectangle<float> (kDna.getX() + cw * (float) i, kDna.getY(), cw, kDna.getHeight());
+        if (i > 0) { g.setColour (kLine); g.fillRect (col.getX(), col.getY() + 14.0f, 1.0f, col.getHeight() - 28.0f); }
+        const float v = editable ? genes[(size_t) i] : 0.25f;
+        const auto c = elementColour (i).withAlpha (editable ? 1.0f : 0.35f);
+        const bool hot = editable && (hoverGene == i || dragGene == i);
+        drawElementSign (g, i, juce::Rectangle<float> (col.getX() + 16.0f, col.getY() + 12.0f, 12.0f, 12.0f), c);
+        g.setColour (editable ? kInk : kDim); g.setFont (font (10.0f, true).withExtraKerningFactor (0.16f));
+        g.drawText (poly::element (i).name, juce::Rectangle<float> (col.getX() + 32.0f, col.getY() + 11.0f, cw - 36.0f, 14.0f), juce::Justification::centredLeft, false);
+        if (editable)
+        {
+            g.setColour (hot ? kInk : kDim); g.setFont (font (10.5f, true));
+            g.drawText (juce::String (juce::roundToInt (v * 100.0f)), juce::Rectangle<float> (col.getX(), col.getBottom() - 20.0f, cw, 14.0f), juce::Justification::centred, false);
+        }
+        // the strand: two helices, wider and faster with more of the element
+        const float x0 = col.getX() + 12.0f, x1 = col.getRight() - 12.0f, cy = col.getY() + 56.0f;
+        const float amp = 3.0f + 16.0f * v, speed = 0.6f + 2.4f * v;
+        juce::Path s1, s2;
+        for (int k = 0; k <= 48; ++k)
+        {
+            const float t = (float) k / 48.0f, x = x0 + (x1 - x0) * t;
+            const float ph = t * kTau * 2.0f + time * speed + (float) i;
+            const float y1 = cy + std::sin (ph) * amp, y2 = cy - std::sin (ph) * amp;
+            if (k == 0) { s1.startNewSubPath (x, y1); s2.startNewSubPath (x, y2); } else { s1.lineTo (x, y1); s2.lineTo (x, y2); }
+            if (k % 3 == 0) { g.setColour (c.withAlpha (0.22f + 0.25f * std::fabs (std::cos (ph)))); g.drawLine (x, y1, x, y2, 1.0f); }
+        }
+        g.setColour (c.withAlpha (hot ? 1.0f : 0.85f));
+        g.strokePath (s1, juce::PathStrokeType (hot ? 2.0f : 1.5f)); g.strokePath (s2, juce::PathStrokeType (hot ? 2.0f : 1.5f));
+    }
+    if (! editable)
+    {
+        g.setColour (kInk.withAlpha (0.8f)); g.setFont (font (11.0f, true).withExtraKerningFactor (0.12f));
+        g.drawText (growing ? "DNA OPENS WHEN THE ALEMBIC IS DONE" : "SELECT A LEAF TO SHAPE ITS DNA", kDna.withTrimmedTop (kDna.getHeight() - 22.0f), juce::Justification::centred, false);
     }
 }
 
 //==============================================================================
-// Buttons
-//==============================================================================
-void TransmuteButton::paintButton (Graphics& g, bool over, bool down)
+int Main::nodeAt (juce::Point<float> p) const
 {
-    g.addTransform (juce::AffineTransform::scale ((float) getWidth() / 70.0f));
-    const Point<float> c (35.0f, 35.0f);
-    const float R = down ? 29.0f : 31.0f;
-    const float a = ready ? 1.0f : 0.45f;
-
-    juce::ColourGradient halo (kCloud.withAlpha ((over || busy ? 0.30f : 0.12f) * a), c.x, c.y, kCloud.withAlpha (0.0f), c.x + 35.0f, c.y, true);
-    g.setGradientFill (halo);
-    g.fillEllipse (0.0f, 0.0f, 70.0f, 70.0f);
-
-    juce::ColourGradient body (Colour (4, 26, 12).withAlpha (a), c.x, c.y - 12.0f, Colour (0, 6, 2).withAlpha (a), c.x, c.y + 32.0f, false);
-    g.setGradientFill (body);
-    g.fillEllipse (c.x - R, c.y - R, 2.0f * R, 2.0f * R);
-
-    Path outer, inner;
-    outer.addEllipse (c.x - R, c.y - R, 2.0f * R, 2.0f * R);
-    inner.addEllipse (c.x - R + 4.5f, c.y - R + 4.5f, 2.0f * (R - 4.5f), 2.0f * (R - 4.5f));
-    glowStroke (g, outer, kCloud.brighter (0.2f), 1.5f, (over ? 1.0f : 0.85f) * a);
-    g.setColour (kMint.withAlpha (0.55f * a));
-    g.strokePath (inner, juce::PathStrokeType (0.9f));
-
-    // icon: a little molecule (hexagon with a node on every corner)
-    Path hex;
-    Point<float> v[6];
-    for (int i = 0; i < 6; ++i)
+    int best = -2; float bd = 1.0e9f;
+    for (auto& l : leaves)
     {
-        const float ang = juce::MathConstants<float>::pi * (-0.5f + (float) i / 3.0f);
-        v[i] = { c.x + std::cos (ang) * 12.5f, c.y + std::sin (ang) * 12.5f };
-        if (i == 0) hex.startNewSubPath (v[i]); else hex.lineTo (v[i]);
+        const float d = l.tip.getDistanceFrom (p);
+        if (d < 16.0f && d < bd) { bd = d; best = l.id; }
     }
-    hex.closeSubPath();
-    g.setColour (kMint.withAlpha (0.9f * a));
-    g.strokePath (hex, juce::PathStrokeType (1.4f, juce::PathStrokeType::curved));
-    for (int i = 0; i < 6; ++i) g.fillEllipse (v[i].x - 2.7f, v[i].y - 2.7f, 5.4f, 5.4f);
+    if (best >= 0) return best;
+    if (p.getDistanceFrom (kC) < 26.0f || juce::Rectangle<float> (kC.x - 7.0f, kC.y - 38.0f, 14.0f, 20.0f).contains (p)) return 0;
+    return -2;
+}
 
-    if (busy)
+int Main::geneAt (juce::Point<float> p) const
+{
+    if (! dnaOpen || ! kDna.contains (p)) return -1;
+    return std::clamp ((int) ((p.x - kDna.getX()) / (kDna.getWidth() / (float) poly::kNumElements)), 0, poly::kNumElements - 1);
+}
+
+Main::Ctl Main::ctlAt (juce::Point<float> p) const
+{
+    if (kSampleBox.contains (p)) return cSampleBox;
+    if (kGenoBtn.contains (p)) return cGenopatch;
+    if (kMutBtn.contains (p)) return cMutate;
+    if (kMutAmt.expanded (0.0f, 4.0f).contains (p)) return cMutAmount;
+    if (kResetBtn.contains (p)) return cReset;
+    if (kGateBtn.contains (p)) return cGate;
+    if (kVolume.expanded (0.0f, 4.0f).contains (p)) return cVolume;
+    if (kGrab.contains (p)) return cGrab;
+    if (kDnaBtn.contains (p)) return cDna;
+    return cNone;
+}
+
+void Main::mouseMove (const juce::MouseEvent& e)
+{
+    const auto p = e.position;
+    hoverCtl = ctlAt (p);
+    hoverNode = hasSource ? nodeAt (p) : -2;
+    hoverGene = geneAt (p);
+    setMouseCursor (hoverCtl != cNone || hoverNode >= 0 ? juce::MouseCursor::PointingHandCursor
+                    : hoverGene >= 0 && selectedId > 0 ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::NormalCursor);
+}
+
+void Main::mouseDown (const juce::MouseEvent& e)
+{
+    const auto p = e.position;
+    dragging = false; dragFrom = -1; dragGene = -1;
+    pressCtl = ctlAt (p);
+    if (e.mods.isPopupMenu())
     {
-        Path arc;
-        arc.addCentredArc (c.x, c.y, R + 3.0f, R + 3.0f, 0.0f, spin, spin + 1.9f, true);
-        glowStroke (g, arc, kLime, 1.5f, 1.0f);
+        if (pressCtl == cGrab) showExportMenu();
+        else if (pressCtl == cNone && ! (dnaOpen && kDna.contains (p)))
+            if (const int n = nodeAt (p); n >= 0 && hasSource) showLeafMenu (n);
+        pressCtl = cNone; return;
     }
-}
 
-void ResetButton::paintButton (Graphics& g, bool over, bool down)
-{
-    g.addTransform (juce::AffineTransform::scale ((float) getWidth() / 36.0f));
-    const Point<float> c (18.0f, 18.0f);
-    const float R = down ? 14.0f : 15.0f;
-    const float a = active ? 1.0f : 0.35f;
-
-    if (over && active)
+    if (pressCtl == cMutAmount || pressCtl == cVolume)
     {
-        juce::ColourGradient halo (kMint.withAlpha (0.22f), c.x, c.y, kMint.withAlpha (0.0f), c.x + 18.0f, c.y, true);
-        g.setGradientFill (halo);
-        g.fillEllipse (0.0f, 0.0f, 36.0f, 36.0f);
+        dragParamStart = p.x;
+        mouseDrag (e);
+        return;
     }
-    Path ring;
-    ring.addEllipse (c.x - R, c.y - R, 2.0f * R, 2.0f * R);
-    glowStroke (g, ring, kMint, 0.9f, (over ? 0.95f : 0.65f) * a);
+    if (pressCtl != cNone) return;
 
-    // counter-clockwise arrow
-    const float a0 = 0.95f, a1 = 5.55f, r = 6.4f;
-    Path arc;
-    arc.addCentredArc (c.x, c.y, r, r, 0.0f, a0, a1, true);
-    g.setColour (kMint.withAlpha (0.95f * a));
-    g.strokePath (arc, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-    const Point<float> p (c.x + std::sin (a0) * r, c.y - std::cos (a0) * r);
-    const Point<float> dir (-std::cos (a0), -std::sin (a0));         // direction of travel when the angle decreases
-    const Point<float> nrm (-dir.y, dir.x);
-    Path head;
-    head.addTriangle (p + dir * 3.4f, p - dir * 1.2f + nrm * 2.8f, p - dir * 1.2f - nrm * 2.8f);
-    g.fillPath (head);
-}
-
-//==============================================================================
-// Scene
-//==============================================================================
-Scene::Scene (PolymerAudioProcessor& p) : proc (p)
-{
-    for (int i = 0; i < kBlobN; ++i) blobR[i] = 40.0f;
-}
-
-Path Scene::vialPath() const
-{
-    Path p;
-    p.startNewSubPath (503.0f, 320.0f);
-    p.lineTo (503.0f, 348.0f);
-    p.lineTo (461.0f, 392.0f);
-    p.lineTo (461.0f, 398.0f);
-    p.lineTo (467.0f, 404.0f);
-    p.lineTo (557.0f, 404.0f);
-    p.lineTo (563.0f, 398.0f);
-    p.lineTo (563.0f, 392.0f);
-    p.lineTo (521.0f, 348.0f);
-    p.lineTo (521.0f, 320.0f);
-    p.closeSubPath();
-    return p.createPathWithRoundedCorners (6.0f);
-}
-
-bool Scene::onVial (Point<float> p) const { return Rectangle<float> (230.0f, 322.0f, 100.0f, 88.0f).contains (p); }
-bool Scene::onGrab (Point<float> p) const { return kGrab.contains (p); }
-bool Scene::onDropZone (Point<float> p) const { return kDropZone.contains (p); }
-
-int Scene::orbAt (Point<float> p) const
-{
-    int best = -1; float bestD = 1e9f;
-    for (const auto& o : orbs)
+    if (dnaOpen && kDna.contains (p))
     {
-        if (o.dying || o.born < 0.25f) continue;
-        const float d = p.getDistanceFrom ({ o.x, o.y });
-        if (d < o.radius() + 8.0f && d < bestD) { bestD = d; best = o.id; }
+        if (const int gi = geneAt (p); gi >= 0 && selectedId > 0 && ! growing) { dragGene = gi; dragGeneStart = genes[(size_t) gi]; }
+        return;
     }
-    return best;
+    if (const int n = nodeAt (p); n >= 0 && hasSource) { dragFrom = n; dragPos = p; return; }
+    if (const int gi = geneAt (p); gi >= 0 && selectedId > 0 && ! growing) { dragGene = gi; dragGeneStart = genes[(size_t) gi]; }
 }
 
-void Scene::burst (Point<float> p, Colour c, int n, float speed)
+void Main::mouseDrag (const juce::MouseEvent& e)
 {
-    for (int i = 0; i < n; ++i)
+    const auto p = e.position;
+    auto setParam = [&] (const char* id, float frac)
     {
-        const float a = rnd.nextFloat() * juce::MathConstants<float>::twoPi, s = speed * (0.3f + rnd.nextFloat());
-        const float life = 0.4f + rnd.nextFloat() * 0.5f;
-        sparks.push_back ({ p, { std::cos (a) * s, std::sin (a) * s }, life, life, 1.2f + rnd.nextFloat() * 1.8f, c, false });
+        if (auto* prm = proc.apvts.getParameter (id)) prm->setValueNotifyingHost (std::clamp (frac, 0.0f, 1.0f));
+    };
+    if (pressCtl == cMutAmount) { setParam ("chaos", (p.x - kMutAmt.getX()) / kMutAmt.getWidth()); return; }
+    if (pressCtl == cVolume)
+    {
+        // the parameter's own range is -24..+6 dB, linear
+        setParam ("volume", (p.x - kVolume.getX()) / kVolume.getWidth()); return;
+    }
+    if (pressCtl == cGrab && hasSource && e.getDistanceFromDragStart() > 6)
+    {
+        pressCtl = cNone;
+        const auto file = proc.exportSound (selectedId, fileName);
+        if (file.existsAsFile())
+            juce::DragAndDropContainer::performExternalDragDropOfFiles (juce::StringArray (file.getFullPathName()), false, this);
+        return;
+    }
+    if (dragGene >= 0)
+    {
+        const float v = std::clamp (dragGeneStart - (float) e.getDistanceFromDragStartY() / 140.0f, 0.0f, 1.0f);
+        proc.setElement (selectedId, dragGene, v);
+        genes = proc.getElements (selectedId);
+        return;
+    }
+    if (dragFrom >= 0 && (dragging || e.getDistanceFromDragStart() > 8))
+    {
+        dragging = true;
+        const auto a = posOf (dragFrom);
+        int gen = 1; for (auto& l : leaves) if (l.id == dragFrom) gen = l.gen + 1;
+        const auto d = p - a;
+        const float na = std::atan2 (d.y, d.x), nl = std::clamp (d.getDistanceFromOrigin() / branchLen (gen), 0.05f, 1.0f);
+        const bool moved = std::fabs (na - dragAngle) > 0.02f || std::fabs (nl - dragLength) > 0.015f;
+        dragAngle = na; dragLength = nl;
+        if (moved && ! growing) proc.previewBranch (dragFrom, dragAngle, dragLength);   // you hear it while you drag
     }
 }
 
-//------------------------------------------------------------------------------
-void Scene::loadFile (const juce::File& f)
+void Main::mouseUp (const juce::MouseEvent& e)
 {
-    if (proc.loadSampleFile (f)) { fileName = f.getFileNameWithoutExtension(); errorTimer = 0.0f; }
-    else                         { errorTimer = 3.5f; }
+    const auto p = e.position;
+    const Ctl released = ctlAt (p);
+    if (pressCtl != cNone && pressCtl == released && e.getDistanceFromDragStart() < 6)
+    {
+        switch (pressCtl)
+        {
+            case cSampleBox: browse(); break;
+            case cGenopatch: if (! hasSource) errorTimer = 2.5f; else if (! growing) proc.startAlembic(); break;
+            case cMutate:    if (! hasSource) errorTimer = 2.5f; else if (! growing) proc.mutate(); break;
+            case cReset:     if (! growing) proc.resetPlant(); break;
+            case cGate:      if (auto* prm = proc.apvts.getParameter ("gate")) prm->setValueNotifyingHost (prm->getValue() > 0.5f ? 0.0f : 1.0f); break;
+            case cGrab:      proc.auditionSelected(); break;
+            case cDna:       dnaOpen = ! dnaOpen; break;
+            default: break;
+        }
+    }
+    else if (dragFrom >= 0)
+    {
+        if (dragging) { if (! growing) proc.growBranch (dragFrom, dragAngle, dragLength); else proc.endPreview(); }
+        else proc.select (dragFrom, true);
+    }
+    dragging = false; dragFrom = -1; dragGene = -1; pressCtl = cNone;
 }
 
-void Scene::browse()
+void Main::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    const Ctl c = ctlAt (e.position);
+    auto reset = [&] (const char* id) { if (auto* prm = proc.apvts.getParameter (id)) prm->setValueNotifyingHost (prm->getDefaultValue()); };
+    if (c == cMutAmount) reset ("chaos");
+    if (c == cVolume) reset ("volume");
+}
+
+void Main::showLeafMenu (int id)
+{
+    juce::PopupMenu m;
+    if (id == 0)
+    {
+        m.addItem (1, "Play the sample");
+        m.addItem (2, "Distill with the Alembic", ! growing);
+    }
+    else
+    {
+        m.addItem (1, "Play");
+        m.addItem (3, "Distill more from here", ! growing);
+        m.addItem (4, "Grow 6 branches (mutate)", ! growing);
+        m.addSeparator();
+        m.addItem (5, "Keep only this branch", ! growing);
+        m.addItem (6, "Delete this branch", ! growing);
+    }
+    juce::Component::SafePointer<Main> safe (this);
+    m.showMenuAsync (juce::PopupMenu::Options(), [safe, id] (int r)
+    {
+        if (safe == nullptr) return;
+        auto& p = safe->proc;
+        switch (r)
+        {
+            case 1: p.select (id, true); break;
+            case 2: p.startAlembic (0); break;
+            case 3: p.select (id, false); p.startAlembic (id); break;
+            case 4: p.select (id, false); p.mutate(); break;
+            case 5: p.keepOnly (id); break;
+            case 6: p.deleteBranch (id); break;
+            default: break;
+        }
+    });
+}
+
+void Main::loadFile (const juce::File& f)
+{
+    dragHover = false;
+    if (proc.loadSampleFile (f)) fileName = f.getFileNameWithoutExtension();
+    else errorTimer = 2.5f;
+}
+
+void Main::browse()
 {
     chooser = std::make_unique<juce::FileChooser> ("Choose a sample", juce::File(), "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg");
-    juce::Component::SafePointer<Scene> safe (this);
+    juce::Component::SafePointer<Main> safe (this);
     chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
                           [safe] (const juce::FileChooser& fc)
                           {
@@ -341,7 +658,7 @@ void Scene::browse()
                           });
 }
 
-void Scene::showExportMenu()
+void Main::showExportMenu()
 {
     juce::PopupMenu m;
     m.addSectionHeader ("Grab sample saves to:");
@@ -349,7 +666,7 @@ void Scene::showExportMenu()
     m.addSeparator();
     m.addItem (2, "Choose export folder...");
     m.addItem (3, "Open export folder");
-    juce::Component::SafePointer<Scene> safe (this);
+    juce::Component::SafePointer<Main> safe (this);
     m.showMenuAsync (juce::PopupMenu::Options(), [safe] (int r)
     {
         if (safe == nullptr) return;
@@ -363,820 +680,32 @@ void Scene::showExportMenu()
                                             if (safe != nullptr && d.isDirectory()) safe->proc.setExportDir (d);
                                         });
         }
-        else if (r == 3)
-        {
-            auto d = safe->proc.getExportDir();
-            d.createDirectory();
-            d.revealToUser();
-        }
+        else if (r == 3) { auto d = safe->proc.getExportDir(); d.createDirectory(); d.revealToUser(); }
     });
 }
 
-void Scene::mouseDown (const juce::MouseEvent& e)
-{
-    const Point<float> p = e.position / K();
-    if (e.mods.isPopupMenu() && onGrab (p)) { showExportMenu(); return; }
-
-    const int id = orbAt (p);
-    if (id > 0)
-    {
-        proc.selectOrb (id, true, false);     // listen only; new variations come from Transmute
-        for (auto& o : orbs) if (o.id == id) o.pulse = 1.0f;
-    }
-    else if (onVial (p))
-    {
-        if (hasSource) { proc.selectOrb (0, true, false); vialPulse = 1.0f; }
-        else browse();
-    }
-    else if (onDropZone (p))
-        browse();
-    else if (onGrab (p) && hasSource)
-        grabArmed = true;
-}
-
-void Scene::mouseDrag (const juce::MouseEvent& e)
-{
-    if (! grabArmed || e.getDistanceFromDragStart() < 6) return;
-    grabArmed = false;
-    const auto file = proc.exportSound (selectedId, fileName);
-    if (file.existsAsFile())
-        juce::DragAndDropContainer::performExternalDragDropOfFiles (juce::StringArray (file.getFullPathName()), false, this);
-}
-
-void Scene::mouseMove (const juce::MouseEvent& e)
-{
-    const Point<float> p = e.position / K();
-    hoverId = orbAt (p);
-    hoverDrop = onDropZone (p);
-    hoverGrab = hasSource && onGrab (p);
-    const bool clickable = hoverId > 0 || onVial (p) || hoverDrop;
-    setMouseCursor (hoverGrab ? juce::MouseCursor::DraggingHandCursor : clickable ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
-}
-
-//------------------------------------------------------------------------------
-// Minimal "pour": a few thin streaks run from the drop zone into the vial.
-void Scene::startDrop()
-{
-    flyers.clear();
-    for (int i = 0; i < kFlyers; ++i)
-    {
-        Fly f;
-        f.delay = (float) i * 0.05f + rnd.nextFloat() * 0.05f;
-        f.t = 0.0f;
-        f.dur = 0.7f + rnd.nextFloat() * 0.2f;
-        f.size = 1.5f + rnd.nextFloat() * 0.8f;
-        f.p0 = { 50.0f + rnd.nextFloat() * 150.0f, 535.0f + rnd.nextFloat() * 40.0f };
-        f.c1 = { 215.0f + rnd.nextFloat() * 30.0f, 520.0f - rnd.nextFloat() * 20.0f };
-        f.c2 = { 272.0f + rnd.nextFloat() * 14.0f, 380.0f + rnd.nextFloat() * 20.0f };
-        f.p3 = { 277.0f + rnd.nextFloat() * 6.0f, 346.0f };
-        flyers.push_back (f);
-    }
-    liquid = 0.0f;
-    liquidTarget = 0.0f;
-    dropGlow = 0.6f;
-    noteTimer = proc.sourceWasTrimmed() ? 5.0f : 0.0f;
-}
-
-void Scene::spawnOrb (const OrbView& v, bool instant)
-{
-    Orb o;
-    o.id = v.id; o.parent = v.parent; o.gen = v.generation; o.hue = v.hue; o.seconds = v.seconds;
-    o.phase = rnd.nextFloat() * 6.28f;
-    if (instant)
-    {
-        o.x = kCloudCentre.x + (rnd.nextFloat() - 0.5f) * 240.0f;
-        o.y = kCloudCentre.y + (rnd.nextFloat() - 0.5f) * 150.0f;
-        o.born = 1.0f;
-    }
-    else
-    {
-        const Orb* par = nullptr;
-        if (v.parent > 0) for (const auto& q : orbs) if (q.id == v.parent && ! q.dying) { par = &q; break; }
-        if (par != nullptr)      // a variation of a variation grows out of the bubble it was made from
-        {
-            const float a = rnd.nextFloat() * juce::MathConstants<float>::twoPi;
-            o.x = par->x; o.y = par->y;
-            o.vx = std::cos (a) * 95.0f; o.vy = std::sin (a) * 95.0f;
-            burst ({ par->x, par->y }, orbColour (o.hue), 6, 50.0f);
-        }
-        else
-        {
-            o.x = kNeck.x + (rnd.nextFloat() - 0.5f) * 8.0f;
-            o.y = kNeck.y;
-            o.vx = (rnd.nextFloat() - 0.5f) * 80.0f;
-            o.vy = -200.0f - rnd.nextFloat() * 60.0f;
-            burst (kNeck, orbColour (o.hue), 8, 60.0f);
-            vialPulse = std::max (vialPulse, 0.6f);
-        }
-    }
-    orbs.push_back (o);
-}
-
-// Reset: every bubble turns to smoke and drifts away.
-void Scene::dissolve()
-{
-    for (auto& o : orbs)
-    {
-        if (o.dying) continue;
-        o.dying = true; o.evap = true;
-        const Colour c = orbColour (o.hue);
-        for (int i = 0; i < 5; ++i)
-        {
-            const float a = rnd.nextFloat() * juce::MathConstants<float>::twoPi, s = 6.0f + rnd.nextFloat() * 16.0f;
-            const float life = 1.0f + rnd.nextFloat() * 1.1f;
-            sparks.push_back ({ { o.x + (rnd.nextFloat() - 0.5f) * 8.0f, o.y + (rnd.nextFloat() - 0.5f) * 8.0f },
-                                { std::cos (a) * s, std::sin (a) * s - 14.0f }, life, life, 4.0f + rnd.nextFloat() * 5.0f, c, true });
-        }
-    }
-    queue.clear();
-    known.clear();
-    kickTimer = 0.0f;
-    revealTimer = 0.0f;
-    pending = 0;
-}
-
-void Scene::sync()
-{
-    const int v = proc.getSampleVersion();
-    hasSource = proc.hasSource();
-    if (v != lastVersion)
-    {
-        const bool instant = firstSync && hasSource;
-        lastVersion = v;
-        orbs.clear(); known.clear(); queue.clear(); peakCache.clear();
-        cloudAlpha = instant ? cloudAlpha : 0.0f;
-        blobInit = false;
-        if (hasSource)
-        {
-            if (instant) { liquid = liquidTarget = kLiquidMax; flyers.clear(); }
-            else startDrop();
-        }
-        else { liquid = liquidTarget = 0.0f; }
-    }
-    const bool wasFirst = firstSync;
-    firstSync = false;
-
-    selectedId = proc.getSelected();
-    pending = proc.getPending();
-
-    const auto views = proc.getOrbs();
-    std::set<int> alive;
-    for (const auto& vw : views) alive.insert (vw.id);
-    for (auto& o : orbs) if (! alive.count (o.id) && ! o.dying) o.dying = true;
-    for (const auto& vw : views)
-        if (! known.count (vw.id))
-        {
-            known.insert (vw.id);
-            if (wasFirst) spawnOrb (vw, true);
-            else queue.push_back (vw);
-        }
-    if (wasFirst && ! orbs.empty())
-        for (int i = 0; i < 240; ++i) step (1.0f / 60.0f);
-
-    const uint32_t tc = proc.getTriggerCount();
-    if (tc != lastTrigger)
-    {
-        lastTrigger = tc;
-        const int id = proc.getLastTriggerId();
-        if (id == 0) { vialPulse = 1.0f; rings.push_back ({ kNeck.x, kNeck.y + 22.0f, 0.0f, kLime }); }
-        for (auto& o : orbs)
-            if (o.id == id && ! o.dying) { o.pulse = 1.0f; rings.push_back ({ o.x, o.y, 0.0f, orbColour (o.hue) }); }
-    }
-    level = std::max (proc.takeOutputPeak(), level * 0.86f);
-}
-
-//------------------------------------------------------------------------------
-void Scene::step (float dt)
-{
-    time += dt;
-
-    // --- flyers (the sample being poured into the vial)
-    for (auto& f : flyers)
-    {
-        if (f.landed) continue;
-        if (f.delay > 0.0f) { f.delay -= dt; continue; }
-        f.t += dt / f.dur;
-        if (f.t >= 1.0f)
-        {
-            f.landed = true;
-            liquidTarget = std::min (kLiquidMax, liquidTarget + kLiquidMax / (float) kFlyers);
-            sloshV += 7.0f * (rnd.nextFloat() - 0.4f);
-        }
-    }
-    if (! flyers.empty() && std::all_of (flyers.begin(), flyers.end(), [] (const Fly& f) { return f.landed; }) && liquid > liquidTarget - 0.01f)
-        flyers.clear();
-
-    liquid += (liquidTarget - liquid) * std::min (1.0f, dt * 4.0f);
-    sloshV += (-70.0f * slosh - 3.5f * sloshV) * dt;
-    slosh += sloshV * dt;
-
-    const float brewTarget = isBrewing() ? 1.0f : 0.0f;
-    brew += (brewTarget - brew) * std::min (1.0f, dt * 4.0f);
-
-    // the potion is green until Transmute, then red for as long as there are variations
-    const bool wantRed = kickTimer > 0.0f || pending > 0 || ! queue.empty()
-                         || std::any_of (orbs.begin(), orbs.end(), [] (const Orb& o) { return ! o.dying; });
-    potionRed += ((wantRed ? 1.0f : 0.0f) - potionRed) * std::min (1.0f, dt * 1.6f);
-
-    // --- bubbles inside the liquid
-    if (hasSource && liquid > 0.1f)
-    {
-        const float rate = 2.0f + 40.0f * brew;
-        if (rnd.nextFloat() < rate * dt)
-            bubbles.push_back ({ 482.0f + rnd.nextFloat() * 60.0f, 400.0f, -(18.0f + rnd.nextFloat() * 26.0f) * (1.0f + brew), 1.2f + rnd.nextFloat() * 2.0f, rnd.nextFloat() * 6.28f });
-    }
-    const float surfaceY = 404.0f - liquid * 66.0f;
-    for (auto& b : bubbles) { b.y += b.vy * dt; b.x += std::sin (time * 3.0f + b.wob) * 6.0f * dt; }
-    bubbles.erase (std::remove_if (bubbles.begin(), bubbles.end(), [&] (const Bubble& b) { return b.y < surfaceY + 2.0f; }), bubbles.end());
-
-    // --- sparks and smoke
-    for (auto& s : sparks) { s.p += s.v * dt; s.v *= std::exp ((s.smoke ? -0.8f : -2.2f) * dt); s.life -= dt; }
-    sparks.erase (std::remove_if (sparks.begin(), sparks.end(), [] (const Spark& s) { return s.life <= 0.0f; }), sparks.end());
-
-    // --- reveal queue: bubbles leave the vial (or the bubble they were made from) one after another
-    if (! queue.empty())
-    {
-        revealTimer -= dt;
-        if (revealTimer <= 0.0f)
-        {
-            spawnOrb (queue.front(), false);
-            queue.erase (queue.begin());
-            revealTimer = 0.14f;
-        }
-    }
-
-    // --- bubble physics
-    const Point<float> C = kCloudCentre;
-    const float rx = 136.0f, ry = 92.0f;
-    const Point<float> anchor0 { 280.0f, 262.0f };
-    for (auto& o : orbs)
-    {
-        o.born = std::min (1.0f, o.born + dt * 1.8f);
-        o.pulse = std::max (0.0f, o.pulse - dt * 2.6f);
-        if (o.dying)
-        {
-            if (o.evap)          // evaporate: drift up and sideways, fade slowly, shed smoke
-            {
-                o.alpha -= dt * 0.9f;
-                o.vy -= 26.0f * dt;
-                o.vx += std::sin (time * 2.3f + o.phase) * 22.0f * dt;
-                o.x += o.vx * dt; o.y += o.vy * dt;
-                if (rnd.nextFloat() < 5.0f * dt)
-                {
-                    const float life = 0.9f + rnd.nextFloat();
-                    sparks.push_back ({ { o.x, o.y }, { (rnd.nextFloat() - 0.5f) * 14.0f, -10.0f - rnd.nextFloat() * 12.0f }, life, life, 3.5f + rnd.nextFloat() * 4.0f, orbColour (o.hue), true });
-                }
-            }
-            else o.alpha -= dt * 2.5f;
-            continue;
-        }
-
-        Point<float> a ((C.x - o.x) * 2.0f, (C.y - o.y) * 2.0f);
-        Point<float> pa = anchor0; float L = 0.0f, k = 1.6f;
-        if (o.parent > 0)
-            for (const auto& q : orbs) if (q.id == o.parent && ! q.dying) { pa = { q.x, q.y }; L = 46.0f; k = 12.0f; break; }
-        {
-            Point<float> d (pa.x - o.x, pa.y - o.y);
-            const float dist = std::max (0.01f, std::sqrt (d.x * d.x + d.y * d.y));
-            const float f = k * (dist - L);
-            a += d * (f / dist);
-        }
-        for (const auto& q : orbs)
-        {
-            if (&q == &o || q.dying) continue;
-            Point<float> d (o.x - q.x, o.y - q.y);
-            const float dist = std::max (0.01f, std::sqrt (d.x * d.x + d.y * d.y));
-            const float minD = o.radius() + q.radius() + 12.0f;
-            if (dist < minD) a += d * (900.0f * (minD - dist) / minD / dist);
-        }
-        const float qx = (o.x - C.x) / rx, qy = (o.y - C.y) / ry;
-        const float qq = std::sqrt (qx * qx + qy * qy);
-        if (qq > 1.0f) a += Point<float> (C.x - o.x, C.y - o.y) * (28.0f * (qq - 1.0f));
-        a.x += 14.0f * std::sin (time * 0.6f + o.phase);
-        a.y += 14.0f * std::cos (time * 0.5f + o.phase * 1.3f);
-
-        o.vx += a.x * dt; o.vy += a.y * dt;
-        const float damp = std::exp (-2.3f * dt);
-        o.vx *= damp; o.vy *= damp;
-        o.x += o.vx * dt; o.y += o.vy * dt;
-    }
-    orbs.erase (std::remove_if (orbs.begin(), orbs.end(), [] (const Orb& o) { return o.dying && o.alpha <= 0.0f; }), orbs.end());
-
-    // --- waves
-    for (auto& r : rings) r.t += dt * 0.85f;
-    rings.erase (std::remove_if (rings.begin(), rings.end(), [] (const Ring& r) { return r.t >= 1.0f; }), rings.end());
-
-    // --- misc timers
-    kickTimer = std::max (0.0f, kickTimer - dt);
-    vialPulse = std::max (0.0f, vialPulse - dt * 2.0f);
-    dropGlow = std::max (0.0f, dropGlow - dt * 0.7f);
-    errorTimer = std::max (0.0f, errorTimer - dt);
-    noteTimer = std::max (0.0f, noteTimer - dt);
-    updateBlob (dt);
-}
-
-void Scene::updateBlob (float dt)
-{
-    int n = 0; Point<float> c;
-    for (const auto& o : orbs) if (! o.dying && o.born > 0.3f) { c += Point<float> (o.x, o.y); ++n; }
-    const float target = n > 0 ? 1.0f : 0.0f;
-    cloudAlpha += (target - cloudAlpha) * std::min (1.0f, dt * (n > 0 ? 3.0f : 1.6f));
-    if (n == 0) return;
-    c = c / (float) n;
-    blobC = blobInit ? blobC + (c - blobC) * std::min (1.0f, dt * 6.0f) : c;
-
-    float tgt[kBlobN];
-    for (int i = 0; i < kBlobN; ++i)
-    {
-        const float th = (float) i * juce::MathConstants<float>::twoPi / (float) kBlobN;
-        const Point<float> u (std::cos (th), std::sin (th));
-        float h = 0.0f;
-        for (const auto& o : orbs)
-            if (! o.dying && o.born > 0.3f)
-                h = std::max (h, (o.x - blobC.x) * u.x + (o.y - blobC.y) * u.y + o.radius());
-        tgt[i] = h + 20.0f;
-    }
-    for (int pass = 0; pass < 3; ++pass)
-    {
-        float tmp[kBlobN];
-        for (int i = 0; i < kBlobN; ++i)
-        {
-            float s = 0.0f;
-            for (int d = -2; d <= 2; ++d) s += tgt[(i + d + kBlobN) % kBlobN];
-            tmp[i] = s / 5.0f;
-        }
-        std::copy (tmp, tmp + kBlobN, tgt);
-    }
-    for (int i = 0; i < kBlobN; ++i)
-        blobR[i] = blobInit ? blobR[i] + (tgt[i] - blobR[i]) * std::min (1.0f, dt * 6.0f) : tgt[i];
-    blobInit = true;
-}
-
-void Scene::advance (float dt)
-{
-    sync();
-    float left = dt;
-    while (left > 1e-6f)
-    {
-        const float h = std::min (left, 1.0f / 60.0f);
-        step (h);
-        left -= h;
-    }
-    if (dt <= 0.0f) step (0.0f);
-}
-
-//------------------------------------------------------------------------------
-// Drawing
-//------------------------------------------------------------------------------
-void Scene::paint (Graphics& g)
-{
-    g.addTransform (juce::AffineTransform::scale (K()));
-    drawFrame (g);
-    drawGrab (g);
-    drawDropZone (g);
-    drawFlyers (g);
-    drawStatus (g);
-
-    const float chaos = proc.apvts.getRawParameterValue ("chaos")->load();
-    text (g, juce::String (juce::roundToInt (chaos)) + "%", 429.0f, 607.0f, 11.0f, kPink.withAlpha (0.8f), 0.05f);
-}
-
-void Scene::drawStatus (Graphics& g)
-{
-    juce::String msg; Colour c = kMint.withAlpha (0.85f);
-    if (errorTimer > 0.0f)         { msg = "Couldn't read that file"; c = Colour (255, 120, 120).withAlpha (0.9f); }
-    else if (! hasSource)          msg = "Drop a sample to begin";
-    else if (noteTimer > 0.0f)     msg = "Long sample - using the first 8 seconds";
-    else if (pending > 0)          msg = "Transmuting...";
-    else if (orbs.empty())         msg = "Press Transmute";
-    else                           msg = "Click a bubble to hear it - Transmute grows it";
-    text (g, msg, 282.0f, 18.0f, 12.0f, c, 0.05f);
-}
-
-void Scene::drawGrab (Graphics& g)
-{
-    const auto r = kGrab;
-    const float a = hasSource ? 1.0f : 0.4f;
-    const bool hot = hoverGrab || grabArmed;
-    g.setColour (kGreen.withAlpha (hot ? 0.14f : 0.05f));
-    g.fillRoundedRectangle (r, 8.0f);
-    Path pr; pr.addRoundedRectangle (r, 8.0f);
-    glowStroke (g, pr, kMint, 1.3f, (hot ? 1.0f : 0.8f) * a);
-    text (g, "grab sample", r.getCentreX(), r.getCentreY() - (hot ? 5.0f : 0.0f), 13.0f, kMint.withAlpha (a), 0.06f);
-    if (hot)
-        text (g, selectedId == 0 ? "drag the original out as .wav" : "drag this sound out as .wav", r.getCentreX(), r.getCentreY() + 10.0f, 9.0f, kMint.withAlpha (0.8f), 0.02f);
-    text (g, "saves to: " + proc.getExportDirName() + "   (right-click to change)", r.getCentreX(), r.getBottom() + 11.0f, 8.5f, kMint.withAlpha (0.45f), 0.02f);
-}
-
-void Scene::drawDropZone (Graphics& g)
-{
-    const auto r = kDropZone;
-    const bool hot = dragHover || hoverDrop;
-    g.setColour (kGreen.withAlpha (hot ? 0.10f : 0.04f));
-    g.fillRoundedRectangle (r, 8.0f);
-    {
-        Path pr; pr.addRoundedRectangle (r, 8.0f);
-        glowStroke (g, pr, dragHover ? kLime : kMint, 1.3f, hot ? 1.0f : 0.85f);
-        if (dropGlow > 0.0f) glowStroke (g, pr, kLime, 1.4f, dropGlow);
-    }
-
-    const auto inner = r.reduced (9.0f, 12.0f);
-    const float cy = inner.getCentreY();
-    auto bars = [&] (const std::vector<float>& pk, Colour col, float scaleTo)
-    {
-        if (pk.empty()) return;
-        float mx = 1e-6f; for (float v : pk) mx = std::max (mx, v);
-        const float bw = inner.getWidth() / (float) pk.size();
-        g.setColour (col);
-        for (size_t i = 0; i < pk.size(); ++i)
-        {
-            const float h = std::max (0.7f, pk[i] / mx * inner.getHeight() * 0.5f * scaleTo);
-            g.fillRect ((float) inner.getX() + (float) i * bw, cy - h, bw * 0.72f, 2.0f * h);
-        }
-    };
-
-    if (! hasSource)
-    {
-        std::vector<float> ph (150);
-        for (size_t i = 0; i < ph.size(); ++i)
-        {
-            const float t = (float) i / (float) ph.size();
-            ph[i] = std::exp (-t * 3.0f) * (0.3f + 0.7f * std::fabs (std::sin ((float) i * 1.7f) * std::sin ((float) i * 0.37f)));
-        }
-        bars (ph, Colour (60, 120, 80).withAlpha (hot ? 0.6f : 0.4f), 1.0f);
-        text (g, dragHover ? "DROP TO LOAD" : "DRAG & DROP", r.getCentreX(), cy - 2.0f, 11.0f, kMint.withAlpha (0.9f), 0.1f);
-        text (g, "or click to browse", r.getCentreX(), cy + 13.0f, 9.5f, kMint.withAlpha (0.5f), 0.03f);
-    }
-    else
-    {
-        auto peaksFor = [&] (int id) -> const std::vector<float>& {
-            auto it = peakCache.find (id);
-            if (it == peakCache.end()) it = peakCache.emplace (id, proc.getPeaks (id)).first;
-            return it->second;
-        };
-        bars (peaksFor (0), Colour (240, 30, 76).withAlpha (selectedId == 0 ? 0.9f : 0.4f), 1.0f);
-        if (selectedId != 0)
-        {
-            float hue = 0.5f;
-            for (const auto& o : orbs) if (o.id == selectedId) hue = o.hue;
-            bars (peaksFor (selectedId), orbColour (hue, 0.9f), 0.9f);
-        }
-        const juce::String cap = (fileName.isNotEmpty() ? fileName + "  -  " : juce::String()) + juce::String (proc.getSourceSeconds(), 1) + " s"
-                                 + (hot ? "  (replace)" : "");
-        g.setColour (kMint.withAlpha (0.8f));
-        g.setFont (makeFont (9.5f, false, 0.02f));
-        g.drawText (cap, Rectangle<float> (r.getX() + 8.0f, r.getBottom() - 15.0f, r.getWidth() - 16.0f, 13.0f), juce::Justification::centredLeft, true);
-    }
-}
-
-void Scene::drawFrame (Graphics& g)
-{
-    Path frame; frame.addRoundedRectangle (kFrame, 62.0f);
-    Path inset; inset.addRoundedRectangle (kFrame.reduced (7.0f), 55.0f);
-
-    g.saveState();
-    g.reduceClipRegion (frame);
-    juce::ColourGradient ig (Colour (3, 20, 9), kCloudCentre.x, kCloudCentre.y + 20.0f, Colour (0, 0, 0), kFrame.getX(), kFrame.getY(), true);
-    g.setGradientFill (ig);
-    g.fillPath (frame);
-
-    // faint ripples around the cloud
-    for (int i = 1; i <= 7; ++i)
-    {
-        const float r = 34.0f + 28.0f * (float) i;
-        g.setColour (kGreen.withAlpha (0.045f - 0.004f * (float) i));
-        g.drawEllipse (kCloudCentre.x - r, kCloudCentre.y - r, 2.0f * r, 2.0f * r, 1.0f);
-    }
-    // glowing floor under the vial
-    fadeLine (g, 150.0f, 410.0f, 400.0f, kCloud, 0.55f);
-    fadeLine (g, 170.0f, 390.0f, 400.0f, kCloud, 0.35f);
-
-    drawMotes (g);
-    drawRings (g);
-    drawCloud (g);
-    drawThreads (g);
-    drawOrbs (g);
-    drawVial (g);
-    for (const auto& s : sparks)
-    {
-        const float a = std::clamp (s.life / s.maxLife, 0.0f, 1.0f);
-        if (s.smoke)
-        {
-            const float rr = s.size * (1.0f + 1.6f * (1.0f - a));
-            juce::ColourGradient sm (s.c.withAlpha (0.30f * a), s.p.x, s.p.y, s.c.withAlpha (0.0f), s.p.x + rr, s.p.y, true);
-            g.setGradientFill (sm);
-            g.fillEllipse (s.p.x - rr, s.p.y - rr, 2.0f * rr, 2.0f * rr);
-        }
-        else
-        {
-            g.setColour (s.c.withAlpha (a));
-            g.fillEllipse (s.p.x - s.size * 0.5f, s.p.y - s.size * 0.5f, s.size, s.size);
-        }
-    }
-    g.restoreState();
-
-    g.setColour (kGreen.withAlpha (0.30f));
-    g.strokePath (inset, juce::PathStrokeType (1.0f));
-    const float lv = std::clamp (level * 1.6f, 0.0f, 1.0f);       // the frame breathes with the sound
-    glowStroke (g, frame, kGreen, 2.0f, 0.85f + 0.1f * brew * std::sin (time * 6.0f) + 0.3f * lv);
-    if (lv > 0.02f)
-    {
-        g.setColour (kGreen.withAlpha (0.10f * lv));
-        g.strokePath (frame, juce::PathStrokeType (9.0f));
-    }
-}
-
-// a few dust motes drifting up through the frame (very faint, just so the picture is never completely still)
-void Scene::drawMotes (Graphics& g)
-{
-    for (int i = 0; i < 26; ++i)
-    {
-        uint32_t h = (uint32_t) (i + 7) * 2654435761u; h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;
-        const float r1 = (float) (h & 1023u) / 1023.0f, r2 = (float) ((h >> 10) & 1023u) / 1023.0f, r3 = (float) ((h >> 20) & 255u) / 255.0f;
-        const float span = kFrame.getHeight() - 30.0f;
-        const float y = kFrame.getBottom() - 12.0f - std::fmod (r2 * span + time * (3.0f + 5.0f * r3), span);
-        const float x = kFrame.getX() + 30.0f + r1 * (kFrame.getWidth() - 60.0f) + 6.0f * std::sin (time * 0.4f + r2 * 9.0f);
-        const float edge = std::min (1.0f, std::min (y - kFrame.getY(), kFrame.getBottom() - y) / 40.0f);
-        const float tw = 0.5f + 0.5f * std::sin (time * (0.8f + r3) + r1 * 20.0f);
-        g.setColour (kMint.withAlpha (std::max (0.0f, edge) * (0.06f + 0.16f * tw)));
-        const float s = 1.0f + 1.2f * r3;
-        g.fillEllipse (x - s * 0.5f, y - s * 0.5f, s, s);
-    }
-}
-
-// waves that run out from a bubble when it is played
-void Scene::drawRings (Graphics& g)
-{
-    for (const auto& r : rings)
-    {
-        const float e = 1.0f - std::pow (1.0f - r.t, 2.2f);
-        const float rad = 9.0f + 85.0f * e, a = std::pow (1.0f - r.t, 1.6f);
-        g.setColour (r.c.withAlpha (0.55f * a));
-        g.drawEllipse (r.x - rad, r.y - rad, 2.0f * rad, 2.0f * rad, 0.6f + 1.6f * (1.0f - r.t));
-    }
-}
-
-void Scene::drawCloud (Graphics& g)
-{
-    const float streamAmt = std::max (cloudAlpha, brew * 0.85f);
-    if (streamAmt < 0.02f) return;
-
-    Point<float> bot (kNeck.x, kNeck.y - 60.0f * brew);
-    if (cloudAlpha > 0.02f) bot = { blobC.x, blobC.y + blobR[kBlobN / 4] };
-
-    // strands from the mouth of the vial up into the cloud
-    for (int k = 0; k < 5; ++k)
-    {
-        Path s;
-        s.startNewSubPath (kNeck);
-        const float fk = (float) k, spread = (fk - 2.0f) * 7.0f;
-        s.cubicTo ({ kNeck.x + spread + (10.0f + 3.0f * fk) * std::sin (time * 1.5f + fk * 1.9f), kNeck.y + (bot.y - kNeck.y) * 0.33f },
-                   { kNeck.x + spread * 1.6f - (12.0f + 2.0f * fk) * std::sin (time * 1.2f + 1.0f + fk), kNeck.y + (bot.y - kNeck.y) * 0.68f },
-                   { bot.x + spread * 1.2f + 4.0f * std::sin (time * 0.9f + fk), bot.y });
-        glowStroke (g, s, kCloud, k == 2 ? 1.2f : 0.8f, streamAmt * (k == 2 ? 0.85f : 0.5f));
-    }
-
-    if (cloudAlpha < 0.02f) return;
-    for (int k = 0; k < 2; ++k)
-    {
-        Point<float> pts[kBlobN];
-        for (int i = 0; i < kBlobN; ++i)
-        {
-            const float th = (float) i * juce::MathConstants<float>::twoPi / (float) kBlobN;
-            const float wob = 1.0f + 0.05f * std::sin (3.0f * th + 0.9f * time + (float) k * 1.7f)
-                                   + 0.035f * std::sin (5.0f * th - 1.3f * time + (float) k)
-                                   + 0.02f * std::sin (8.0f * th + 2.0f * time);
-            pts[i] = { blobC.x + std::cos (th) * blobR[i] * wob, blobC.y + std::sin (th) * blobR[i] * wob };
-        }
-        Path p;
-        auto mid = [&] (int a, int b) { return (pts[a % kBlobN] + pts[b % kBlobN]) * 0.5f; };
-        p.startNewSubPath (mid (kBlobN - 1, 0));
-        for (int i = 0; i < kBlobN; ++i) p.quadraticTo (pts[i], mid (i, i + 1));
-        p.closeSubPath();
-        if (k == 0)
-        {
-            g.setColour (kCloud.withAlpha (0.05f * cloudAlpha));
-            g.fillPath (p);
-        }
-        glowStroke (g, p, kCloud, k == 0 ? 1.9f : 1.1f, cloudAlpha * (k == 0 ? 0.95f : 0.5f));
-    }
-}
-
-// Threads: vial -> every first-generation bubble, bubble -> each variation made from it.
-void Scene::drawThreads (Graphics& g)
-{
-    for (const auto& o : orbs)
-    {
-        const float fade = std::min (o.alpha, std::min (o.born * 2.5f, 1.0f));
-        if (fade <= 0.01f) continue;
-        Point<float> p0 = kNeck;
-        Colour c0 = kCloud;
-        if (o.parent > 0)
-        {
-            bool found = false;
-            for (const auto& q : orbs) if (q.id == o.parent) { p0 = { q.x, q.y }; c0 = orbColour (q.hue); found = true; break; }
-            if (! found) continue;
-        }
-        const Point<float> p1 (o.x, o.y), d = p1 - p0;
-        const float len = std::max (1.0f, std::sqrt (d.x * d.x + d.y * d.y));
-        const Point<float> nrm (-d.y / len, d.x / len);
-        const float amp = 3.0f + 0.07f * len;
-        const Point<float> c1 = p0 + d * 0.33f + nrm * (amp * std::sin (time * 1.4f + o.phase));
-        const Point<float> c2 = p0 + d * 0.68f + nrm * (amp * std::sin (time * 1.1f + o.phase * 1.7f + 1.3f));
-        Path p;
-        p.startNewSubPath (p0);
-        p.cubicTo (c1, c2, p1);
-        const Colour col1 = orbColour (o.hue);
-        const float depth = (float) std::min (o.gen - 1, 3);
-        for (int pass = 0; pass < 2; ++pass)
-        {
-            const float al = (pass == 0 ? 0.10f : 0.75f - 0.08f * depth) * fade;
-            juce::ColourGradient gr (c0.withAlpha (al), p0.x, p0.y, col1.withAlpha (al), p1.x, p1.y, false);
-            g.setGradientFill (gr);
-            g.strokePath (p, juce::PathStrokeType (pass == 0 ? 3.6f : 0.9f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        }
-    }
-}
-
-void Scene::drawOrbs (Graphics& g)
-{
-    for (const auto& o : orbs)
-    {
-        const float appear = o.born < 1.0f ? easeOutBack (o.born) : 1.0f;
-        const bool hov = o.id == hoverId && ! o.dying;
-        const float s = appear * (hov ? 1.14f : 1.0f) * (1.0f + o.pulse * 0.45f);
-        const float r = o.radius() * s;
-        const float al = std::clamp (o.alpha, 0.0f, 1.0f) * std::min (1.0f, o.born * 3.0f);
-        const Colour col = orbColour (o.hue);
-
-        juce::ColourGradient glow (col.withAlpha (0.5f * al * (1.0f + o.pulse)), o.x, o.y, col.withAlpha (0.0f), o.x + r * 3.6f, o.y, true);
-        g.setGradientFill (glow);
-        g.fillEllipse (o.x - r * 3.6f, o.y - r * 3.6f, r * 7.2f, r * 7.2f);
-
-        juce::ColourGradient core (col.brighter (0.7f).withAlpha (al), o.x - r * 0.3f, o.y - r * 0.35f, col.darker (0.15f).withAlpha (al), o.x + r * 0.5f, o.y + r * 0.6f, true);
-        g.setGradientFill (core);
-        g.fillEllipse (o.x - r, o.y - r, 2.0f * r, 2.0f * r);
-        g.setColour (juce::Colours::white.withAlpha (0.5f * al));
-        g.fillEllipse (o.x - r * 0.58f, o.y - r * 0.74f, r * 0.72f, r * 0.38f);      // gloss
-
-        if (o.id == selectedId && ! o.dying)
-        {
-            g.setColour (juce::Colours::white.withAlpha (al * (0.72f + 0.2f * std::sin (time * 4.0f))));
-            g.drawEllipse (o.x - r - 5.0f, o.y - r - 5.0f, 2.0f * (r + 5.0f), 2.0f * (r + 5.0f), 1.4f);
-        }
-        else if (hov)
-        {
-            g.setColour (juce::Colours::white.withAlpha (al * 0.35f));
-            g.drawEllipse (o.x - r - 4.0f, o.y - r - 4.0f, 2.0f * (r + 4.0f), 2.0f * (r + 4.0f), 1.0f);
-        }
-        if (hov)
-            text (g, juce::String (o.seconds, 1) + " s", o.x, o.y - r - 13.0f, 10.0f, kMint.withAlpha (0.9f * al), 0.04f);
-    }
-}
-
-void Scene::drawVial (Graphics& g)
-{
-    g.saveState();
-    g.addTransform (kVialMove);
-    const Path vp = vialPath();
-    const float surfaceY = 404.0f - liquid * 66.0f;
-
-    if (hasSource && selectedId == 0)
-    {
-        juce::ColourGradient halo (kLime.withAlpha (0.08f + 0.14f * vialPulse), 512.0f, 372.0f, kLime.withAlpha (0.0f), 512.0f, 292.0f, true);
-        g.setGradientFill (halo);
-        g.fillEllipse (402.0f, 292.0f, 220.0f, 160.0f);
-    }
-
-    g.setColour (Colour (255, 255, 255).withAlpha (0.03f));
-    g.fillPath (vp);
-
-    if (hasSource && liquid > 0.01f)
-    {
-        g.saveState();
-        g.reduceClipRegion (vp);
-        Path wave;
-        wave.startNewSubPath (452.0f, 420.0f);
-        for (float x = 452.0f; x <= 572.0f; x += 4.0f)
-            wave.lineTo (x, surfaceY + 1.8f * std::sin (x * 0.09f + time * 2.2f) * (0.45f + brew) + slosh * (x - 512.0f) * 0.07f);
-        wave.lineTo (572.0f, 420.0f);
-        wave.closeSubPath();
-
-        const Colour top = Colour (96, 255, 150).interpolatedWith (Colour (255, 74, 96), potionRed);
-        const Colour bot = Colour (10, 132, 60).interpolatedWith (Colour (128, 8, 32), potionRed);
-        juce::ColourGradient lg (top.withAlpha (0.9f), 512.0f, surfaceY, bot.withAlpha (0.94f), 512.0f, 404.0f, false);
-        g.setGradientFill (lg);
-        g.fillPath (wave);
-
-        Path line;
-        for (float x = 452.0f; x <= 572.0f; x += 4.0f)
-        {
-            const float y = surfaceY + 1.8f * std::sin (x * 0.09f + time * 2.2f) * (0.45f + brew) + slosh * (x - 512.0f) * 0.07f;
-            if (x == 452.0f) line.startNewSubPath (x, y); else line.lineTo (x, y);
-        }
-        g.setColour (Colour (200, 255, 220).interpolatedWith (Colour (255, 190, 200), potionRed).withAlpha (0.8f));
-        g.strokePath (line, juce::PathStrokeType (1.3f));
-        for (const auto& b : bubbles)
-        {
-            g.setColour (Colour (190, 255, 215).interpolatedWith (Colour (255, 170, 180), potionRed).withAlpha (0.55f));
-            g.drawEllipse (b.x - b.r, b.y - b.r, 2.0f * b.r, 2.0f * b.r, 1.0f);
-        }
-        g.restoreState();
-    }
-
-    const bool sel = hasSource && selectedId == 0;
-    const float a = (hasSource ? 0.8f : 0.55f) + (sel ? 0.2f : 0.0f) + 0.2f * brew * std::sin (time * 7.0f) + 0.2f * vialPulse;
-    glowStroke (g, vp, kLime, 1.8f, std::clamp (a, 0.0f, 1.0f));
-    g.setColour (kLime.withAlpha (0.55f));
-    g.drawLine (499.0f, 320.0f, 525.0f, 320.0f, 1.6f);
-    g.setColour (juce::Colours::white.withAlpha (0.16f));
-    g.drawLine (507.0f, 326.0f, 507.0f, 344.0f, 1.5f);          // glass shine on the neck
-    g.drawLine (474.0f, 388.0f, 495.0f, 363.0f, 1.3f);
-    g.restoreState();
-}
-
-void Scene::drawFlyers (Graphics& g)
-{
-    for (const auto& f : flyers)
-    {
-        if (f.delay > 0.0f || f.landed) continue;
-        for (int k = 0; k < 3; ++k)
-        {
-            const float t = std::clamp (f.t - (float) k * 0.035f, 0.0f, 1.0f);
-            const float e = t * t * (3.0f - 2.0f * t);
-            const Point<float> p = bezier (f.p0, f.c1, f.c2, f.p3, e);
-            const float al = (1.0f - (float) k / 3.0f) * 0.85f;
-            const float sz = f.size * (1.0f - (float) k * 0.18f);
-            g.setColour (Colour (200, 255, 220).withAlpha (al));
-            g.fillEllipse (p.x - sz * 0.5f, p.y - sz * 0.5f, sz, sz);
-        }
-    }
-}
-
-} // namespace polyui
-
 //==============================================================================
-// Editor
-//==============================================================================
-PolymerEditor::PolymerEditor (PolymerAudioProcessor& p) : juce::AudioProcessorEditor (&p), proc (p), scene (p)
+PolymerEditor::PolymerEditor (PolymerAudioProcessor& p) : AudioProcessorEditor (&p), proc (p), main (p)
 {
-    addAndMakeVisible (backdrop);
-    addAndMakeVisible (scene);
-    addAndMakeVisible (button);
-    addAndMakeVisible (resetButton);
-    addAndMakeVisible (chaosKnob);
-    addAndMakeVisible (gateToggle);
-
-    button.onClick = [this]
-    {
-        if (! proc.hasSource()) { scene.browse(); return; }
-        if (proc.transmute()) scene.kick();
-    };
-    resetButton.onClick = [this] { pressReset(); };
-
-    chaosKnob.setSliderStyle (juce::Slider::RotaryVerticalDrag);
-    chaosKnob.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
-    chaosKnob.setRotaryParameters (juce::MathConstants<float>::pi * 1.25f, juce::MathConstants<float>::pi * 2.75f, true);
-    chaosKnob.setMouseDragSensitivity (240);
-    chaosKnob.setLookAndFeel (&laf);
-    attChaos = std::make_unique<SliderAtt> (proc.apvts, "chaos", chaosKnob);
-    chaosKnob.setDoubleClickReturnValue (true, 40.0);
-
-    gateToggle.setLookAndFeel (&laf);
-    gateToggle.setMouseCursor (juce::MouseCursor::PointingHandCursor);
-    attGate = std::make_unique<ButtonAtt> (proc.apvts, "gate", gateToggle);
-
-    setSize (504, 601);
-    setResizable (false, false);
-    scene.advance (0.0f);
+    setOpaque (true);
+    addAndMakeVisible (main);
+    setResizable (true, true);
+    setResizeLimits (kW * 3 / 4, kH * 3 / 4, kW * 2, kH * 2);
+    if (auto* c = getConstrainer()) c->setFixedAspectRatio ((double) kW / (double) kH);
+    setSize (kW, kH);
     startTimerHz (30);
 }
 
-PolymerEditor::~PolymerEditor()
-{
-    stopTimer();
-    chaosKnob.setLookAndFeel (nullptr);
-    gateToggle.setLookAndFeel (nullptr);
-}
-
-void PolymerEditor::pressReset()
-{
-    if (! proc.hasSource()) return;
-    proc.resetCloud();
-    scene.dissolve();
-}
+PolymerEditor::~PolymerEditor() { stopTimer(); }
 
 void PolymerEditor::resized()
 {
-    const float K = (float) getWidth() / polyui::kW;
-    auto R = [&] (float x, float y, float w, float h) { return juce::Rectangle<int> ((int) std::lround (x * K), (int) std::lround (y * K), (int) std::lround (w * K), (int) std::lround (h * K)); };
-    backdrop.setBounds (getLocalBounds());
-    scene.setBounds (getLocalBounds());
-    button.setBounds (R (237.0f, 492.0f, 104.0f, 104.0f));
-    chaosKnob.setBounds (R (389.0f, 502.0f, 80.0f, 80.0f));
-    resetButton.setBounds (R (487.0f, 530.0f, 36.0f, 36.0f));
-    gateToggle.setBounds (R (419.0f, 432.0f, 132.0f, 28.0f));
+    main.setTransform (juce::AffineTransform::scale ((float) getWidth() / (float) kW));
+    main.setBounds (0, 0, kW, kH);
 }
+
+void PolymerEditor::timerCallback() { main.advance (1.0f / 30.0f); }
+void PolymerEditor::advanceAnimation (float seconds) { for (float t = 0.0f; t < seconds; t += 1.0f / 30.0f) main.advance (1.0f / 30.0f); }
 
 bool PolymerEditor::isInterestedInFileDrag (const juce::StringArray& files)
 {
@@ -1190,28 +719,7 @@ bool PolymerEditor::isInterestedInFileDrag (const juce::StringArray& files)
 
 void PolymerEditor::filesDropped (const juce::StringArray& files, int, int)
 {
-    scene.setDragHover (false);
+    main.setDragHover (false);
     for (auto& f : files)
-        if (isInterestedInFileDrag (juce::StringArray (f))) { scene.loadFile (juce::File (f)); return; }
-}
-
-void PolymerEditor::timerCallback()
-{
-    static juce::uint32 last = 0;
-    const auto now = juce::Time::getMillisecondCounter();
-    const float dt = last == 0 ? 1.0f / 30.0f : std::clamp ((float) (now - last) * 0.001f, 0.005f, 0.1f);
-    last = now;
-    advanceAnimation (dt);
-}
-
-void PolymerEditor::advanceAnimation (float seconds)
-{
-    scene.advance (seconds);
-    button.ready = proc.hasSource();
-    button.busy = scene.isBrewing();
-    button.spin += seconds * 5.0f;
-    button.repaint();
-    resetButton.active = proc.hasSource() && ! proc.getOrbs().empty();
-    resetButton.repaint();
-    scene.repaint();
+        if (isInterestedInFileDrag (juce::StringArray (f))) { main.loadFile (juce::File (f)); return; }
 }

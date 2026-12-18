@@ -1,8 +1,8 @@
-// Headless test of PolymerAudioProcessor: loading, transmute, selection, MIDI playback, state round trip.
-// usage: proc_test <sample.wav>
+// Headless test of PolymerAudioProcessor (Genopatch version).  usage: proc_test sample.wav
 #include "../Source/PluginProcessor.h"
-#include <cmath>
 #include <cstdio>
+#include <set>
+#include <string>
 
 static int failures = 0;
 static void check (const char* name, bool ok, const std::string& extra = "")
@@ -11,240 +11,273 @@ static void check (const char* name, bool ok, const std::string& extra = "")
     if (! ok) ++failures;
 }
 
-static double energy (const juce::AudioBuffer<float>& b)
+// plays `blocks` of 512 samples; note on at the start (if note >= 0), note off after `offAfter` blocks; returns energy
+static double play (PolymerAudioProcessor& p, int blocks, int note, int offAfter, bool& finite, float* peak = nullptr, double* zeroRate = nullptr, double* tailEnergy = nullptr)
 {
-    double e = 0.0;
-    for (int c = 0; c < b.getNumChannels(); ++c)
-        for (int i = 0; i < b.getNumSamples(); ++i) e += (double) b.getSample (c, i) * b.getSample (c, i);
-    return e;
-}
-
-// renders `blocks` blocks, optionally with one note-on in the first block; returns total energy and whether all finite
-static double play (PolymerAudioProcessor& p, int blocks, int note, int noteOffBlock, bool& finite, float* peakOut = nullptr)
-{
-    double e = 0.0; float pk = 0.0f; finite = true;
+    double e = 0.0, tail = 0.0; finite = true; float pk = 0.0f; long zc = 0, cnt = 0; float prev = 0.0f;
     for (int b = 0; b < blocks; ++b)
     {
-        juce::AudioBuffer<float> buf (2, 512);
-        juce::MidiBuffer midi;
-        if (b == 0 && note >= 0) midi.addEvent (juce::MidiMessage::noteOn (1, note, (juce::uint8) 100), 10);
-        if (b == noteOffBlock && note >= 0) midi.addEvent (juce::MidiMessage::noteOff (1, note), 5);
-        p.processBlock (buf, midi);
-        e += energy (buf);
-        for (int c = 0; c < 2; ++c)
-            for (int i = 0; i < 512; ++i) { const float v = buf.getSample (c, i); if (! std::isfinite (v)) finite = false; pk = std::max (pk, std::fabs (v)); }
+        juce::AudioBuffer<float> buf (2, 512); juce::MidiBuffer m;
+        if (b == 0 && note >= 0) m.addEvent (juce::MidiMessage::noteOn (1, note, (juce::uint8) 100), 0);
+        if (b == offAfter && note >= 0) m.addEvent (juce::MidiMessage::noteOff (1, note), 0);
+        p.processBlock (buf, m);
+        for (int i = 0; i < 512; ++i)
+        {
+            const float v = buf.getSample (0, i);
+            if (! std::isfinite (v)) finite = false;
+            e += (double) v * v; pk = std::max (pk, std::fabs (v));
+            if (offAfter >= 0 && b > offAfter + 440) tail += (double) v * v;   // after the longest release (4 s)
+            if (b < 20) { if ((prev < 0.0f) != (v < 0.0f)) ++zc; prev = v; ++cnt; }
+        }
     }
-    if (peakOut) *peakOut = pk;
+    if (peak) *peak = pk;
+    if (zeroRate) *zeroRate = cnt ? (double) zc / (double) cnt : 0.0;
+    if (tailEnergy) *tailEnergy = tail;
     return e;
 }
 
 int main (int argc, char** argv)
 {
-    if (argc < 2) { std::puts ("usage: proc_test sample.wav"); return 2; }
+    if (argc < 2) return 2;
     juce::ScopedJuceInitialiser_GUI init;
+    const juce::File sample (argv[1]);
+    bool fin = true;
+
     PolymerAudioProcessor proc;
     proc.setPlayConfigDetails (0, 2, 48000.0, 512);
     proc.prepareToPlay (48000.0, 512);
-    bool fin = true;
 
-    check ("starts empty", ! proc.hasSource() && proc.getOrbs().empty());
+    check ("starts empty", ! proc.hasSource() && proc.getNodes().empty());
     check ("no sound without a sample", play (proc, 10, 60, -1, fin) == 0.0);
-    check ("transmute without sample is refused", ! proc.transmute());
+    check ("Alembic without a sample is refused", ! proc.startAlembic());
     check ("missing file is rejected", ! proc.loadSampleFile (juce::File ("/nonexistent/file.wav")));
+    check ("load sample", proc.loadSampleFile (sample));
+    check ("seed selected, no branches yet", proc.hasSource() && proc.getNodes().empty() && proc.getSelected() == 0);
+    { const double e = play (proc, 60, -1, -1, fin); check ("loading auditions the sample", e > 1e-3 && fin, "energy " + std::to_string (e)); }
+    { float pk; const double e = play (proc, 60, 60, -1, fin, &pk); check ("MIDI plays the sample while the seed is selected", e > 1e-3 && fin && pk <= 1.0f); }
 
-    check ("load sample", proc.loadSampleFile (juce::File (argv[1])));
-    check ("has source, no bubbles yet", proc.hasSource() && proc.getOrbs().empty() && proc.getSelected() == 0);
+    // ---- Genopatch ----
+    const auto t0 = juce::Time::getMillisecondCounterHiRes();
+    check ("Alembic accepted", proc.startAlembic());
+    check ("second Alembic while growing is refused", ! proc.startAlembic());
+    juce::Thread::sleep (2500);
+    const auto mid = proc.getNodes();
+    check ("branches appear while it grows", proc.isGrowing() && mid.size() == 6 && proc.getGrowProgress() > 0.0f && proc.getGrowProgress() < 1.0f,
+           std::to_string (mid.size()) + " branches, progress " + std::to_string (proc.getGrowProgress()));
+    check ("Alembic finishes", proc.waitUntilIdle (120000));
+    const double secs = (juce::Time::getMillisecondCounterHiRes() - t0) / 1000.0;
+    auto nodes = proc.getNodes();
+    bool allSeed = true; float bestMatch = 0, worstMatch = 100;
+    for (auto& n : nodes) { allSeed &= n.parent == 0 && n.genopatch && n.generation == 1; bestMatch = std::max (bestMatch, n.match); worstMatch = std::min (worstMatch, n.match); }
+    check ("6 Alembic branches from the seed", nodes.size() == 6 && allSeed, std::to_string (nodes.size()));
+    check ("they resemble the sample", bestMatch > 35.0f, "best " + std::to_string (bestMatch) + " %, worst " + std::to_string (worstMatch) + " %, " + std::to_string (secs) + " s");
     {
-        const double e = play (proc, 40, -1, -1, fin);   // audition of the freshly loaded sample
-        check ("loading auditions the sample", e > 1e-3 && fin, "energy " + std::to_string (e));
+        int sel = proc.getSelected(); float selMatch = -1;
+        for (auto& n : nodes) if (n.id == sel) selMatch = n.match;
+        check ("the best match is selected at the end", sel > 0 && std::fabs (selMatch - bestMatch) < 0.01f);
     }
-    play (proc, 300, -1, -1, fin);                   // let the audition tail ring out
-    float pk = 0.0f;
-    const double eOrig = play (proc, 220, 60, -1, fin, &pk);
-    check ("MIDI note plays the sample", eOrig > 1e-3 && fin && pk <= 1.0f, "peak " + std::to_string (pk));
-    play (proc, 300, -1, -1, fin);
-    const double eUp = play (proc, 220, 72, -1, fin);
-    check ("note +12 plays (shorter, so less energy than C5)", eUp > 1e-4 && eUp < eOrig, "up " + std::to_string (eUp) + " orig " + std::to_string (eOrig));
-
-    // transmute
-    check ("transmute accepted", proc.transmute());
-    check ("second transmute while busy is refused", ! proc.transmute());
-    check ("variations finish", proc.waitUntilIdle (20000));
-    auto orbs = proc.getOrbs();
-    check ("6 bubbles created", orbs.size() == (size_t) PolymerAudioProcessor::kBatch, std::to_string (orbs.size()));
-    bool ok = true; std::set<int> ids;
-    for (auto& o : orbs) { ok &= o.parent == 0 && o.generation == 1 && o.hue >= 0.0f && o.hue <= 1.0f && o.seconds > 0.0f; ids.insert (o.id); }
-    check ("bubbles are children of the original with unique ids", ok && ids.size() == orbs.size());
-    check ("peaks available", proc.getPeaks (orbs[0].id).size() == 160);
-
-    // select a bubble -> MIDI now plays that sound
-    const auto trigBefore = proc.getTriggerCount();
-    proc.selectOrb (orbs[2].id, true, false);
-    const double eVar = play (proc, 60, -1, -1, fin);
-    check ("selecting a bubble auditions it", eVar > 1e-3 && fin && proc.getTriggerCount() > trigBefore && proc.getLastTriggerId() == orbs[2].id);
-    check ("selection stored", proc.getSelected() == orbs[2].id);
-    const double eVarNote = play (proc, 60, 60, -1, fin);
-    check ("MIDI plays the selected bubble", eVarNote > 1e-3 && fin);
-
-    // bloom: clicking a bubble with no children makes its variations
-    proc.selectOrb (orbs[0].id, false, true);
-    check ("bloom started", proc.getPending() > 0);
-    check ("bloom finishes", proc.waitUntilIdle (20000));
-    auto orbs2 = proc.getOrbs();
-    int gen2 = 0; for (auto& o : orbs2) if (o.generation == 2 && o.parent == orbs[0].id) ++gen2;
-    check ("bloom adds 6 children of that bubble", gen2 == 6 && orbs2.size() == 12);
-    proc.selectOrb (orbs[0].id, false, true);
-    check ("second click on same bubble does not bloom again", proc.getPending() == 0);
-
-    // gate / release
     {
-        proc.selectOrb (0, false, false);
-        auto* gate = proc.apvts.getParameter ("gate");
-        gate->setValueNotifyingHost (0.0f);
-        const double eFull = play (proc, 80, 48, 3, fin);      // note off at block 3, gate off -> keeps sounding
-        gate->setValueNotifyingHost (1.0f);
-        const double eCut = play (proc, 80, 48, 3, fin);       // gate on -> cut
-        check ("gate on cuts the sound at note-off", eCut < eFull * 0.5, std::to_string (eCut) + " vs " + std::to_string (eFull));
-        gate->setValueNotifyingHost (0.0f);
-    }
-
-    // chaos parameter reaches the engine
-    {
-        proc.waitUntilIdle (20000);
-        auto* ch = proc.apvts.getParameter ("chaos");
-        ch->setValueNotifyingHost (1.0f);
-        proc.selectOrb (0, false, false);
-        check ("transmute at chaos 100", proc.transmute() && proc.waitUntilIdle (20000));
-        ch->setValueNotifyingHost (ch->convertTo0to1 (40.0f));
-    }
-
-    // export (drag out as .wav)
-    {
-        const auto orbs = proc.getOrbs();
-        const auto f0 = proc.exportSound (0, "my sample");
-        const auto f1 = proc.exportSound (orbs.empty() ? 0 : orbs[0].id, "my sample");
-        juce::WavAudioFormat wav;
-        std::unique_ptr<juce::AudioFormatReader> r0 (f0.existsAsFile() ? wav.createReaderFor (f0.createInputStream().release(), true) : nullptr);
-        std::unique_ptr<juce::AudioFormatReader> r1 (f1.existsAsFile() ? wav.createReaderFor (f1.createInputStream().release(), true) : nullptr);
-        check ("export original as wav", r0 != nullptr && r0->numChannels == 2 && r0->bitsPerSample == 24 && r0->lengthInSamples > 1000, f0.getFileName().toStdString());
-        check ("export variation as wav (other file)", r1 != nullptr && r1->lengthInSamples > 100 && f1 != f0, f1.getFileName().toStdString());
-        const auto f2 = proc.exportSound (0, "my sample");
-        check ("exporting again never overwrites an earlier export", f2.existsAsFile() && f2 != f0 && f0.existsAsFile());
-        f0.deleteFile(); f1.deleteFile(); f2.deleteFile();
-        check ("export unknown id fails cleanly", ! proc.exportSound (99999, "x").existsAsFile());
-    }
-
-    // cloud limit
-    for (int i = 0; i < 12; ++i) { proc.selectOrb (0, false, false); proc.transmute(); proc.waitUntilIdle (20000); }
-    check ("cloud never exceeds the limit", (int) proc.getOrbs().size() <= PolymerAudioProcessor::kMaxOrbs, std::to_string (proc.getOrbs().size()));
-
-    // state round trip
-    {
-        proc.selectOrb (0, false, false);
-        proc.waitUntilIdle (20000);
-        const auto before = proc.getOrbs();
-        const int sel = before.back().id;
-        proc.selectOrb (sel, false, false);
-        juce::MemoryBlock state;
-        proc.getStateInformation (state);
-        std::printf ("state size: %.1f KB for %zu bubbles\n", state.getSize() / 1024.0, before.size());
-
-        PolymerAudioProcessor p2;
-        p2.setPlayConfigDetails (0, 2, 48000.0, 512);
-        p2.prepareToPlay (48000.0, 512);
-        p2.setStateInformation (state.getData(), (int) state.getSize());
-        check ("restored project has the source", p2.hasSource());
-        check ("restored project re-renders all bubbles", p2.waitUntilIdle (60000));
-        const auto after = p2.getOrbs();
-        bool same = after.size() == before.size();
-        for (size_t i = 0; same && i < after.size(); ++i) same &= after[i].id == before[i].id && after[i].parent == before[i].parent
-                                                                 && std::fabs (after[i].seconds - before[i].seconds) < 1e-5f
-                                                                 && std::fabs (after[i].hue - before[i].hue) < 1e-4f;
-        if (! same)
+        float pk;
+        const double e = play (proc, 80, 60, 40, fin, &pk);
+        check ("MIDI plays the selected patch (a synth now)", e > 1e-3 && fin && pk <= 1.0f, "peak " + std::to_string (pk));
+        // pitch of note 60 and 72 (YIN on 0.4 s of output); the synth plays chromatically
+        auto f0Of = [&] (int note)
         {
-            std::printf ("DEBUG before %zu after %zu\n", before.size(), after.size());
-            for (size_t i = 0; i < std::max (before.size(), after.size()); ++i)
-                std::printf ("  [%zu] before id %d par %d sec %.5f hue %.4f | after id %d par %d sec %.5f hue %.4f\n", i,
-                    i < before.size() ? before[i].id : -9, i < before.size() ? before[i].parent : -9, i < before.size() ? before[i].seconds : 0.f, i < before.size() ? before[i].hue : 0.f,
-                    i < after.size() ? after[i].id : -9, i < after.size() ? after[i].parent : -9, i < after.size() ? after[i].seconds : 0.f, i < after.size() ? after[i].hue : 0.f);
-        }
-        check ("restored bubbles are identical (ids, tree, length, colour)", same);
-        auto pa = proc.getPeaks (sel), pb = p2.getPeaks (sel);
-        bool peaksSame = pa.size() == pb.size();
-        for (size_t i = 0; peaksSame && i < pa.size(); ++i) peaksSame &= std::fabs (pa[i] - pb[i]) < 1e-5f;
-        check ("restored waveform of a variation is identical", peaksSame);
-        check ("restored selection", p2.getSelected() == sel);
-        check ("restored chaos parameter", std::fabs (p2.apvts.getRawParameterValue ("chaos")->load() - 40.0f) < 0.2f);
-
-        // garbage state must not crash
-        const char junk[] = "this is not a state";
-        p2.setStateInformation (junk, (int) sizeof junk);
-        check ("garbage state is ignored", p2.hasSource());
+            poly::Audio a; a.sr = 48000.0; a.resize (512 * 40);
+            for (int bl = 0; bl < 40; ++bl)
+            {
+                juce::AudioBuffer<float> buf (2, 512); juce::MidiBuffer m;
+                if (bl == 0) m.addEvent (juce::MidiMessage::noteOn (1, note, (juce::uint8) 100), 0);
+                proc.processBlock (buf, m);
+                for (int i = 0; i < 512; ++i) { a.ch[0][(size_t) (bl * 512 + i)] = buf.getSample (0, i); a.ch[1][(size_t) (bl * 512 + i)] = buf.getSample (1, i); }
+            }
+            juce::MidiBuffer off; off.addEvent (juce::MidiMessage::allNotesOff (1), 0); juce::AudioBuffer<float> b2 (2, 512); proc.processBlock (b2, off);
+            for (int k = 0; k < 200; ++k) { juce::MidiBuffer m; b2.clear(); proc.processBlock (b2, m); }
+            return poly::detail::detectF0 (a);
+        };
+        const float f60 = f0Of (60), f72 = f0Of (72);
+        check ("one octave up plays an octave higher", f60 > 0.0f && std::fabs (f72 / f60 - 2.0f) < 0.12f, std::to_string (f60) + " Hz -> " + std::to_string (f72) + " Hz");
+    }
+    {   // note-off releases the voice
+        double tailRel;
+        play (proc, 520, 60, 20, fin, nullptr, nullptr, &tailRel);
+        check ("note-off releases the synth voice", tailRel < 1e-5, std::to_string (tailRel));
     }
 
-    // new sample replaces everything
+    // ---- Synplant-style branches ----
+    const int from = nodes[0].id;
+    const int a = proc.growBranch (from, 0.7f, 0.5f);
+    const auto ea = proc.getElements (a);
+    {
+        auto nv = proc.getNodes(); bool ok = false;
+        for (auto& n : nv) if (n.id == a) ok = n.parent == from && n.generation == 2 && std::fabs (n.length - 0.5f) < 1e-4f && std::fabs (n.angle - 0.7f) < 1e-4f;
+        check ("growBranch makes a child with the dragged angle and length", a > 0 && ok && proc.getSelected() == a);
+    }
+    const int b = proc.growBranch (from, 0.7f, 0.5f);
+    const int c = proc.growBranch (from, 0.75f, 0.5f);
+    const int d = proc.growBranch (from, 0.7f + 3.14159f, 0.5f);
+    const int e1 = proc.growBranch (from, 0.7f, 0.08f);
+    auto diff = [&] (int x, int y) { const auto p = proc.getElements (x), q = proc.getElements (y); float s = 0; for (int i = 0; i < poly::kNumElements; ++i) s += std::fabs (p[(size_t) i] - q[(size_t) i]); return s; };
+    check ("same angle + length = the same sound", diff (a, b) < 1e-5f);
+    check ("a nearby angle = a similar sound, the opposite angle = a different one", diff (a, c) < diff (a, d) * 0.5f,
+           std::to_string (diff (a, c)) + " vs " + std::to_string (diff (a, d)));
+    check ("a short branch stays close to its parent", diff (e1, from) < diff (a, from), std::to_string (diff (e1, from)) + " vs " + std::to_string (diff (a, from)));
+    (void) ea;
+    {
+        const size_t before = proc.getNodes().size();
+        proc.select (a, false);
+        proc.mutate();
+        int kids = 0; for (auto& n : proc.getNodes()) kids += n.parent == a ? 1 : 0;
+        check ("MUTATE grows 6 branches from the selected one", kids == PolymerAudioProcessor::kMutateCount && proc.getNodes().size() == before + 6);
+    }
+    {   // live preview while dragging: the held note follows the branch, nothing is added until release
+        const size_t before = proc.getNodes().size();
+        const int sel = proc.getSelected();
+        proc.previewBranch (sel, 1.0f, 0.3f);
+        bool f2; const double e1 = play (proc, 20, -1, -1, f2);
+        proc.previewBranch (sel, 2.5f, 0.9f);
+        const double e2 = play (proc, 20, -1, -1, f2);
+        check ("preview plays while dragging and adds no branch", e1 > 1e-4 && e2 > 1e-4 && f2 && proc.getNodes().size() == before && proc.getSelected() == sel);
+        proc.endPreview();
+        const double e3 = play (proc, 200, -1, -1, f2);
+        const double e4 = play (proc, 20, -1, -1, f2);
+        check ("ending the preview stops the note", e4 < 1e-6, std::to_string (e3) + " then " + std::to_string (e4));
+        const int nb = proc.growBranch (sel, 2.5f, 0.9f);
+        const double e5 = play (proc, 20, -1, -1, f2);
+        check ("releasing grows the branch and plays it", nb > 0 && proc.getNodes().size() == before + 1 && e5 > 1e-4);
+    }
+    {   // DNA editing
+        const int s = proc.getSelected();
+        proc.setElement (s, 0, 0.9f);
+        const float v = proc.getElements (s)[0];
+        proc.setElement (s, 0, 0.1f);
+        const float w = proc.getElements (s)[0];
+        check ("FIRE gene follows the slider", v > 0.75f && w < 0.25f, std::to_string (v) + " / " + std::to_string (w));
+        check ("the seed's DNA cannot be edited", ! proc.canEdit (0) && proc.canEdit (s));
+        float pk; const double en = play (proc, 40, 60, 20, fin, &pk);
+        check ("an edited patch still plays", en > 1e-4 && fin && pk <= 1.0f);
+    }
+
+    // ---- leaf menu ----
+    {
+        // delete removes the branch and what grew from it
+        const int root = proc.growBranch (0, 0.3f, 0.6f);
+        const int kid = proc.growBranch (root, 0.4f, 0.5f);
+        const int kid2 = proc.growBranch (kid, 0.4f, 0.5f);
+        const size_t before = proc.getNodes().size();
+        proc.deleteBranch (kid);
+        bool gone = true; for (auto& n : proc.getNodes()) gone &= n.id != kid && n.id != kid2;
+        check ("delete removes the branch and its children", gone && proc.getNodes().size() == before - 2);
+        // keep only: the way to it and what grew from it
+        const int k1 = proc.growBranch (root, 1.0f, 0.5f);
+        const int k2 = proc.growBranch (k1, 1.0f, 0.5f);
+        proc.keepOnly (k1);
+        std::set<int> ids; for (auto& n : proc.getNodes()) ids.insert (n.id);
+        check ("keep only keeps the path and the sub-branches", ids == std::set<int> { root, k1, k2 } && proc.getSelected() == k1, std::to_string (ids.size()) + " left");
+        // distill more from here: 6 Alembic branches as children of that leaf, the rest stays
+        check ("distill from a leaf accepted", proc.startAlembic (k2));
+        check ("distill from a leaf finishes", proc.waitUntilIdle (120000));
+        int kids = 0; float bm = 0; for (auto& n : proc.getNodes()) if (n.parent == k2 && n.genopatch) { ++kids; bm = std::max (bm, n.match); }
+        check ("6 distilled branches grow from that leaf, the rest stays", kids == 6 && proc.getNodes().size() == 9, "best " + std::to_string (bm) + " %");
+    }
+
+    // ---- export ----
+    {
+        const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("polymer_test_exports");
+        dir.deleteRecursively(); proc.setExportDir (dir);
+        const int ex = proc.getSelected();
+        const auto f0 = proc.exportSound (0, "test"), f1 = proc.exportSound (ex, "test"), f2 = proc.exportSound (ex, "test");
+        juce::AudioFormatManager fm; fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> r0 (fm.createReaderFor (f0)), r1 (fm.createReaderFor (f1));
+        check ("export the sample as a 24-bit wav", r0 != nullptr && r0->numChannels == 2 && r0->bitsPerSample == 24 && r0->lengthInSamples > 1000, f0.getFileName().toStdString());
+        check ("export a branch as a wav (rendered synth)", r1 != nullptr && r1->lengthInSamples > 2000 && f1 != f0, f1.getFileName().toStdString());
+        check ("exporting again never overwrites", f2.existsAsFile() && f2 != f1 && f1.existsAsFile());
+        check ("export of an unknown id fails cleanly", ! proc.exportSound (99999, "x").existsAsFile());
+    }
+
+    // ---- limit ----
+    {
+        juce::Random r (3);
+        for (int i = 0; i < 70; ++i) { const auto nv = proc.getNodes(); proc.growBranch (nv[(size_t) r.nextInt ((int) nv.size())].id, r.nextFloat() * 6.28f, r.nextFloat()); }
+        check ("the plant never exceeds the limit", (int) proc.getNodes().size() <= PolymerAudioProcessor::kMaxNodes, std::to_string (proc.getNodes().size()));
+        std::set<int> ids; bool parentsOk = true;
+        for (auto& n : proc.getNodes()) ids.insert (n.id);
+        for (auto& n : proc.getNodes()) parentsOk &= n.parent == 0 || ids.count (n.parent) == 1;
+        check ("after pruning every branch still has its parent", parentsOk);
+    }
+
+    // ---- state ----
+    {
+        proc.apvts.getParameter ("chaos")->setValueNotifyingHost (0.7f);
+        juce::MemoryBlock st; proc.getStateInformation (st);
+        PolymerAudioProcessor p2; p2.setPlayConfigDetails (0, 2, 48000.0, 512); p2.prepareToPlay (48000.0, 512);
+        p2.setStateInformation (st.getData(), (int) st.getSize());
+        const auto n1 = proc.getNodes(), n2 = p2.getNodes();
+        bool same = n1.size() == n2.size();
+        for (size_t i = 0; same && i < n1.size(); ++i)
+            same = n1[i].id == n2[i].id && n1[i].parent == n2[i].parent && std::fabs (n1[i].angle - n2[i].angle) < 1e-4f && std::fabs (n1[i].length - n2[i].length) < 1e-4f
+                   && std::fabs (n1[i].heat - n2[i].heat) < 1e-3f && n1[i].genopatch == n2[i].genopatch;
+        float dna = 0; for (auto& n : n1) { const auto p = proc.getElements (n.id), q = p2.getElements (n.id); for (int i = 0; i < 6; ++i) dna += std::fabs (p[(size_t) i] - q[(size_t) i]); }
+        check ("restored project: same plant", p2.hasSource() && same, std::to_string (n1.size()) + " / " + std::to_string (n2.size()));
+        check ("restored project: same DNA", dna < 1e-2f, std::to_string (dna));
+        check ("restored selection and parameters", p2.getSelected() == proc.getSelected() && std::fabs (p2.apvts.getRawParameterValue ("chaos")->load() - 70.0f) < 0.2f);
+        float pk; const double en = play (p2, 40, 60, 20, fin, &pk);
+        check ("restored project plays", en > 1e-4 && fin);
+
+        // an old (version 5) project: only the sample comes back
+        juce::XmlElement old ("PolymerState");
+        auto* cloud = old.createNewChildElement ("Cloud");
+        juce::MemoryBlock flac;
+        { auto x = juce::AudioProcessor::getXmlFromBinary (st.getData(), (int) st.getSize()); flac.fromBase64Encoding (x->getChildByName ("Plant")->getStringAttribute ("flac")); }
+        cloud->setAttribute ("flac", flac.toBase64Encoding());
+        auto* nd = cloud->createNewChildElement ("Node"); nd->setAttribute ("id", 1); nd->setAttribute ("parent", 0); nd->setAttribute ("seed", "1234"); nd->setAttribute ("chaos", 0.4);
+        juce::MemoryBlock ob; juce::AudioProcessor::copyXmlToBinary (old, ob);
+        PolymerAudioProcessor p3; p3.setStateInformation (ob.getData(), (int) ob.getSize());
+        check ("an old Polymer project opens with its sample", p3.hasSource() && p3.getNodes().empty());
+        // a v6 project: 26 genes per branch -> loads, the new genes stay off
+        {
+            auto x = juce::AudioProcessor::getXmlFromBinary (st.getData(), (int) st.getSize());
+            for (auto* b : x->getChildByName ("Plant")->getChildWithTagNameIterator ("Branch"))
+            {
+                juce::StringArray g; g.addTokens (b->getStringAttribute ("genes"), ",", ""); g.removeRange (poly::kGenesV6, 100);
+                b->setAttribute ("genes", g.joinIntoString (","));
+            }
+            juce::MemoryBlock vb; juce::AudioProcessor::copyXmlToBinary (*x, vb);
+            PolymerAudioProcessor p5; p5.setPlayConfigDetails (0, 2, 48000.0, 512); p5.prepareToPlay (48000.0, 512);
+            p5.setStateInformation (vb.getData(), (int) vb.getSize());
+            float pk2; bool f3; const double en2 = play (p5, 40, 60, 20, f3, &pk2);
+            check ("a v6 project (fewer genes) opens with all its branches and plays", p5.getNodes().size() == proc.getNodes().size() && en2 > 1e-4 && f3);
+        }
+        const char junk[] = "garbage"; PolymerAudioProcessor p4; p4.setStateInformation (junk, sizeof junk);
+        check ("garbage state is ignored", ! p4.hasSource());
+    }
+
+    // ---- reset / new sample ----
     {
         const int v = proc.getSampleVersion();
-        check ("loading a new sample", proc.loadSampleFile (juce::File (argv[1])));
-        check ("cloud cleared and version bumped", proc.getOrbs().empty() && proc.getSampleVersion() == v + 1 && proc.getSelected() == 0);
-        check ("transmute works again", proc.transmute() && proc.waitUntilIdle (20000) && proc.getOrbs().size() == 6);
+        proc.resetPlant();
+        check ("reset removes all branches, keeps the sample", proc.getNodes().empty() && proc.hasSource() && proc.getSelected() == 0 && proc.getSampleVersion() == v);
+        proc.growBranch (0, 1.0f, 0.4f);
+        check ("branches grow from the seed without the Alembic", proc.getNodes().size() == 1);
+        check ("loading a new sample clears the plant", proc.loadSampleFile (sample) && proc.getNodes().empty() && proc.getSampleVersion() == v + 1);
+        check ("Alembic can be stopped by a new sample", proc.startAlembic() && proc.loadSampleFile (sample) && proc.waitUntilIdle (10000) && proc.getNodes().empty());
     }
 
-    // reset, hue closeness, export folder
+    // ---- stress ----
     {
-        proc.selectOrb (0, false, false);
-        check ("transmute before reset", proc.transmute() && proc.waitUntilIdle (20000));
-        auto first = proc.getOrbs();
-        check ("first-generation colours are varied", [&] { float lo = 1, hi = 0; for (auto& o : first) { lo = std::min (lo, o.hue); hi = std::max (hi, o.hue); } return first.size() >= 6 && hi - lo > 0.15f; }());
-        proc.selectOrb (first[0].id, false, false);
-        check ("transmute from a variation", proc.transmute() && proc.waitUntilIdle (20000));
-        bool close = true, anyChild = false;
-        for (auto& o : proc.getOrbs())
-            if (o.parent == first[0].id) { anyChild = true; if (std::fabs (o.hue - first[0].hue) > 0.081f) close = false; }
-        check ("variations of a variation keep their parent's colour (+-0.08)", anyChild && close);
-
-        const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("polymer_export_test");
-        dir.deleteRecursively();
-        proc.setExportDir (dir);
-        check ("export dir set", proc.getExportDir() == dir);
-        const auto ex = proc.exportSound (first[0].id, "my sample");
-        check ("export goes to the chosen folder", ex.existsAsFile() && ex.getParentDirectory() == dir);
-        juce::MemoryBlock st; proc.getStateInformation (st);
-        proc.setExportDir (juce::File());
-        proc.setStateInformation (st.getData(), (int) st.getSize());
-        check ("export folder restored from project state", proc.getExportDir() == dir);
-        proc.waitUntilIdle (60000);
-
-        const int ver = proc.getSampleVersion();
-        proc.resetCloud();
-        check ("reset removes all variations", proc.getOrbs().empty());
-        check ("reset keeps the sample", proc.hasSource() && proc.getSelected() == 0 && proc.getSampleVersion() == ver);
-        check ("reset: nothing pending", proc.getPending() == 0);
-        check ("reset: peaks of the original still there", ! proc.getPeaks (0).empty());
-        check ("transmute works after reset", proc.transmute() && proc.waitUntilIdle (20000) && proc.getOrbs().size() == 6);
-        proc.resetCloud(); proc.resetCloud();
-        check ("double reset is harmless", proc.getOrbs().empty());
-        juce::MemoryBlock st2; proc.getStateInformation (st2);
-        check ("exported file still exists after reset", ex.existsAsFile());
-        dir.deleteRecursively();
-    }
-
-    // MIDI stress: many notes, pitch bend, all-notes-off, no NaN
-    {
-        bool allFinite = true;
-        for (int b = 0; b < 200; ++b)
+        proc.growBranch (0, 2.0f, 0.6f);
+        bool ok = true; juce::Random r (9);
+        for (int b = 0; b < 600; ++b)
         {
-            juce::AudioBuffer<float> buf (2, 256);
-            juce::MidiBuffer midi;
-            for (int k = 0; k < 4; ++k) midi.addEvent (juce::MidiMessage::noteOn (1, 30 + (b * 7 + k * 11) % 60, (juce::uint8) 127), k * 40);
-            if (b % 17 == 0) midi.addEvent (juce::MidiMessage::pitchWheel (1, 16383), 100);
-            if (b % 50 == 49) midi.addEvent (juce::MidiMessage::allNotesOff (1), 50);
-            proc.processBlock (buf, midi);
-            for (int c = 0; c < 2; ++c) for (int i = 0; i < 256; ++i) { const float v = buf.getSample (c, i); if (! std::isfinite (v) || std::fabs (v) > 1.0f) allFinite = false; }
+            juce::AudioBuffer<float> buf (2, 1 + r.nextInt (1024)); juce::MidiBuffer m;
+            for (int k = 0; k < 3; ++k) m.addEvent (juce::MidiMessage::noteOn (1, 20 + r.nextInt (100), (juce::uint8) (1 + r.nextInt (126))), r.nextInt (buf.getNumSamples()));
+            if (r.nextInt (4) == 0) m.addEvent (juce::MidiMessage::allNotesOff (1), 0);
+            if (r.nextInt (8) == 0) m.addEvent (juce::MidiMessage::pitchWheel (1, r.nextInt (16384)), 0);
+            proc.processBlock (buf, m);
+            for (int ch = 0; ch < 2; ++ch) for (int i = 0; i < buf.getNumSamples(); ++i) { const float v = buf.getSample (ch, i); if (! std::isfinite (v) || std::fabs (v) > 1.0f) ok = false; }
         }
-        check ("MIDI stress: finite and within +-1", allFinite);
+        check ("MIDI stress: finite and within +-1", ok);
     }
-
-    std::printf ("%s (%d failures)\n", failures ? "SOME TESTS FAILED" : "ALL TESTS PASSED", failures);
+    std::printf (failures ? "%d TEST(S) FAILED\n" : "ALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

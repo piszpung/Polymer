@@ -1,27 +1,30 @@
 #pragma once
 
 #include <atomic>
-#include <deque>
 #include <memory>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Sampler.h"
+#include "Alembic.h"
 
-// What the editor needs to know about one bubble in the cloud.
-struct OrbView
+// What the editor needs to know about one branch of the plant.
+struct NodeView
 {
     int id = 0;
-    int parent = 0;          // 0 = the original sample (the vial)
+    int parent = 0;          // 0 = the seed (the sample)
     int generation = 1;
-    float hue = 0.6f;
-    float seconds = 1.0f;
+    float angle = 0.0f;      // direction of the branch (radians, 0 = right, clockwise)
+    float length = 0.5f;     // 0..1 (how far the sound moved from its parent)
+    float heat = 0.5f;       // 0 = cool / soft .. 1 = hot / bright (leaf colour)
+    float match = -1.0f;     // % match to the sample for Alembic branches, -1 for mutations
+    bool genopatch = false;
 };
 
 class PolymerAudioProcessor : public juce::AudioProcessor
 {
 public:
-    static constexpr int kMaxOrbs = 36;       // bubbles kept in the cloud (oldest leaves are dissolved)
-    static constexpr int kBatch = 6;          // variations per Transmute
+    static constexpr int kMaxNodes = 48;      // branches kept (the oldest leaves wither)
+    static constexpr int kMutateCount = 6;    // branches the MUTATE button grows
 
     PolymerAudioProcessor();
     ~PolymerAudioProcessor() override;
@@ -39,7 +42,7 @@ public:
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 8.0; }
+    double getTailLengthSeconds() const override { return 4.0; }
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
     void setCurrentProgram (int) override {}
@@ -50,81 +53,111 @@ public:
 
     // ---- API used by the editor (message thread) -----------------------------------------------------
     bool loadSampleFile (const juce::File&);          // false = could not read / silent
-    bool transmute();                                  // variations of the selected sound; false = nothing to do / busy
-    void selectOrb (int id, bool audition, bool bloom);
+    bool startAlembic (int fromId = 0);                // distils sounds like the sample: 0 = a new plant, else 6 branches from that leaf
+    static constexpr double kAlembicSeconds = 12.0;    // search time (a faster computer gets further)
+    bool isGrowing() const { return growing.load(); }
+    float getGrowProgress() const { return growProgress.load(); }
+    int  growBranch (int parentId, float angle, float length);   // Synplant-style: a new branch, returns its id (-1 = none)
+    void mutate();                                     // a few branches around the selected one
+    // live preview while a branch is dragged out: a held note follows the branch's angle and length
+    void previewBranch (int parentId, float angle, float length);
+    void endPreview();
+    void deleteBranch (int id);                        // the branch and everything that grew from it
+    void keepOnly (int id);                            // keeps this branch, the way to it and what grew from it
+    void select (int id, bool audition);
+    void auditionSelected();
     bool hasSource() const;
     int  getSelected() const;
-    int  getPending() const { return pending.load(); }
-    std::vector<OrbView> getOrbs() const;              // all bubbles (without the original)
-    std::vector<float> getPeaks (int id) const;        // waveform thumbnail (id 0 = original)
+    std::vector<NodeView> getNodes() const;
+    std::vector<float> getPeaks() const;               // waveform thumbnail of the sample
     float getSourceSeconds() const;
-    void resetCloud();                                 // drops all variations, keeps the sample (back to the state before the first Transmute)
+    void resetPlant();                                 // drops all branches, keeps the sample
+    std::array<float, poly::kNumElements> getElements (int id) const;
+    void setElement (int id, int element, float value);   // edits the branch's DNA in place
+    bool canEdit (int id) const;                       // false for the seed (it is the sample itself)
+
     juce::File getExportDir() const;                   // where "grab sample" writes its .wav files
-    void setExportDir (const juce::File&);             // remembered in the project and as the default for new ones
+    void setExportDir (const juce::File&);
     juce::String getExportDirName() const;
-    // writes a sound (0 = original) as a 24-bit WAV into a temp folder, for dragging it out of the plug-in; invalid File on failure
-    juce::File exportSound (int id, const juce::String& baseName) const;
+    juce::File exportSound (int id, const juce::String& baseName) const;   // 24-bit WAV; invalid File on failure
     int  getSampleVersion() const { return sampleVersion.load(); }
+    int  getPlantVersion() const { return plantVersion.load(); }   // changes whenever branches change
     bool sourceWasTrimmed() const { return trimmed.load(); }
     uint32_t getTriggerCount() const { return triggerCount.load(); }
-    float takeOutputPeak() { return outPeak.exchange (0.0f); }         // loudest sample since the last call (for the editor's glow)
+    float takeOutputPeak() { return outPeak.exchange (0.0f); }
     int  getLastTriggerId() const { return lastTriggerId.load(); }
 
     juce::AudioProcessorValueTreeState apvts;
 
-    // test hook: blocks until all pending variations are rendered
+    // test hook: blocks until Alembic has finished
     bool waitUntilIdle (int timeoutMs) const;
 
 private:
-    struct Spec { int id; int parentId; uint32_t seed; float chaos; };
-    struct Job  { int epoch = 0; bool restore = false; std::vector<Spec> specs; };
+    struct Node
+    {
+        int id = 0, parent = -1, gen = 0;
+        poly::Patch patch;
+        float angle = 0.0f, length = 0.5f, match = -1.0f;
+        bool geno = false;
+    };
 
     class Worker : public juce::Thread
     {
     public:
-        explicit Worker (PolymerAudioProcessor& o) : juce::Thread ("Polymer worker"), owner (o) {}
+        explicit Worker (PolymerAudioProcessor& o) : juce::Thread ("Polymer Alembic"), owner (o) {}
         void run() override { owner.workerLoop (*this); }
     private:
         PolymerAudioProcessor& owner;
     };
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
-
     void workerLoop (juce::Thread&);
-    void processJob (const Job&, juce::Thread&);
-    bool publish (std::shared_ptr<poly::Sound>, int epoch);
-    std::shared_ptr<poly::Sound> findLocked (int id) const;
-    void retireLocked (const std::shared_ptr<poly::Sound>&);
-    int  findPrunableLocked (int protectedParent) const;
+    void runAlembic (juce::Thread&, int epochAtStart, int fromId);
+    poly::Patch branchPatchLocked (int parentId, float angle, float length) const;
     void setSource (poly::Audio&&, bool wasTrimmed, const juce::MemoryBlock* encoded = nullptr);
-    void purgeGraveyard (bool all);
-    std::shared_ptr<poly::Sound> makeSound (int id, int parent, int gen, poly::Dna, poly::Audio&&, float parentHue = 0.0f) const;
+    Node* findLocked (int id);
+    const Node* findLocked (int id) const;
+    void pruneLocked();
+    void applySelectionLocked();
+    static float heatOf (const poly::Patch&);
+    void bump() { plantVersion.fetch_add (1); }
 
-    // tree (guarded by `lock`; the audio thread never touches it)
+    // the plant (guarded by `lock`; the audio thread never touches it)
     mutable juce::CriticalSection lock;
-    std::vector<std::shared_ptr<poly::Sound>> sounds;          // sounds[0] = original, rest in creation order
-    std::vector<std::pair<std::shared_ptr<poly::Sound>, juce::uint32>> graveyard;
-    int selected = 0, nextId = 1, epoch = 0, wantSelected = -1;
-    float refRms = 0.0f;
-    juce::String exportDirPath;      // empty = default (Documents/Polymer exports); guarded by lock
-    juce::MemoryBlock sourceFlac;   // the source as saved in the project (16-bit FLAC), guarded by lock
+    std::vector<Node> nodes;                                   // nodes[0] = the seed (the sample)
+    std::shared_ptr<poly::Sound> source;                      // the sample itself
+    std::vector<std::pair<std::shared_ptr<poly::Sound>, juce::uint32>> oldSources;   // kept alive a few seconds: voices fade out
+    int selected = 0, nextId = 1, epoch = 0;
+    float refRms = 0.0f, holdSeconds = 1.0f, rootGuess = 0.0f;
+    bool previewActive = false;
+    juce::String exportDirPath;
+    juce::MemoryBlock sourceFlac;
+    std::vector<float> sourcePeaks;
 
-    juce::CriticalSection queueLock;
-    std::deque<Job> jobs;
     Worker worker { *this };
-    std::atomic<int> pending { 0 };
+    std::atomic<bool> growRequest { false }, growing { false };
+    int growFrom = 0;                                          // guarded by lock
+    std::atomic<float> growProgress { 0.0f };
 
     // audio thread side
-    std::atomic<const poly::Sound*> active { nullptr };
-    std::atomic<const poly::Sound*> auditionReq { nullptr };
-    std::atomic<int> sampleVersion { 0 }, lastTriggerId { 0 };
+    std::atomic<const poly::Sound*> activeSample { nullptr };  // non-null = the seed is selected: keys play the sample
+    poly::SharedPatch activePatch;                             // otherwise keys play this patch
+    std::atomic<int> auditionReq { 0 };                        // 1 = play the sample, 2 = play the patch
+    std::atomic<int> previewCmd { 0 }, previewVersion { 0 };   // 1 = start a held preview note, 3 = stop it
+    int previewSeen = 0;
+    bool previewOn = false;
+    std::atomic<int> sampleVersion { 0 }, plantVersion { 0 }, lastTriggerId { 0 }, selectedForAudio { 0 };
     std::atomic<uint32_t> triggerCount { 0 };
-    std::atomic<bool> trimmed { false };
-    std::atomic<float> outPeak { 0.0f };
+    std::atomic<bool> trimmed { false }, hasAudioSource { false };
+    std::atomic<float> outPeak { 0.0f }, holdSecondsForAudio { 1.0f };
     poly::Sampler sampler;
+    poly::SynthEngine synth;
+    int auditionVoiceLeft = 0, auditionVoice = -1;
+    uint64_t auditionAge = 0;
     double hostRate = 44100.0;
-    std::atomic<float>* pChaos = nullptr;
+    std::atomic<float>* pMutation = nullptr;
     std::atomic<float>* pGate = nullptr;
+    std::atomic<float>* pVolume = nullptr;
     juce::AudioFormatManager formats;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PolymerAudioProcessor)
