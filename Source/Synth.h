@@ -22,9 +22,11 @@ enum Gene
     gPitchEnv, gPitchDecay,
     gLfoRate, gLfoDepth, gDrive, gWidth, gFine,
     gString, gStringDecay, gStringTone, gHpCut,     // v7: a plucked-string resonator and a second (high-pass) filter
+    gOsc3Level, gOsc3Ratio, gFormant, gVowel, gNoiseDecay,   // v9: a third oscillator, a vowel (formant) filter, a noise envelope
     kGenes
 };
 constexpr int kGenesV6 = gString;                    // projects saved by v6 have this many genes
+constexpr int kGenesV7 = gOsc3Level;                 // ... and by v7 / v8
 
 struct Patch
 {
@@ -34,7 +36,8 @@ struct Patch
 
     Patch() { g.fill (0.5f); g[gOscMix] = 0.0f; g[gFmIndex] = 0.0f; g[gNoise] = 0.0f; g[gSub] = 0.0f; g[gCutoff] = 0.8f;
               g[gReso] = 0.1f; g[gFiltMode] = 0.0f; g[gAttack] = 0.05f; g[gSustain] = 0.7f; g[gRelease] = 0.3f; g[gLfoDepth] = 0.0f; g[gDrive] = 0.0f; g[gWidth] = 0.2f;
-              g[gString] = 0.0f; g[gStringDecay] = 0.5f; g[gStringTone] = 0.6f; g[gHpCut] = 0.0f; }
+              g[gString] = 0.0f; g[gStringDecay] = 0.5f; g[gStringTone] = 0.6f; g[gHpCut] = 0.0f;
+              g[gOsc3Level] = 0.0f; g[gOsc3Ratio] = 0.5f; g[gFormant] = 0.0f; g[gVowel] = 0.5f; g[gNoiseDecay] = 1.0f; }
 };
 
 // ---- gene -> physical value ----
@@ -98,8 +101,9 @@ public:
     {
         sr = (float) sampleRate; note = midiNote; vel = 0.35f + 0.65f * velocity;
         active = true; held = true;
-        ph1 = 0.0f; ph2 = 0.0f; ph2b = 0.25f; phs = 0.0f; lfoPh = 0.0f;
-        amp = 0.0f; stage = 0; fenv = 1.0f; penv = 1.0f; fmenv = 1.0f; exc = 1.0f;
+        ph1 = 0.0f; ph2 = 0.0f; ph2b = 0.25f; phs = 0.0f; ph3 = 0.1f; lfoPh = 0.0f;
+        amp = 0.0f; stage = 0; fenv = 1.0f; penv = 1.0f; fmenv = 1.0f; exc = 1.0f; nenv = 1.0f;
+        fa1L = fa2L = fb1L = fb2L = fa1R = fa2R = fb1R = fb2R = 0.0f;
         s1L = s2L = s1R = s2R = 0.0f; h1L = h2L = h1R = h2R = 0.0f; nz = 0.0f; rng = seed * 2654435761u + 1u;
         dc1 = dc2 = 0.0f; dcx1 = dcx2 = 0.0f;
         sbuf.fill (0.0f); sw = 0; sdamp = 0.0f;
@@ -145,6 +149,19 @@ public:
         strDampG = 1.0f - std::exp (-6.2831853f * map::expRange (g[gStringTone], 600.0f, 0.45f * sr) / sr);
         excCoef = coefFor (0.004f + 0.05f * (1.0f - g[gStringTone]));
         hpG = std::tan (3.14159265f * std::min (map::expRange (g[gHpCut], 15.0f, 6000.0f), 0.45f * sr) / sr);
+        // third oscillator: its own interval, slightly detuned the other way
+        osc3 = g[gOsc3Level] * g[gOsc3Level];
+        ratio3 = map::osc2Ratio (g[gOsc3Ratio]) / det2;
+        // noise envelope (gene 1 = the noise lasts as long as the note)
+        noiseDecCoef = g[gNoiseDecay] > 0.97f ? 1.0f : coefFor (map::seconds (g[gNoiseDecay], 0.004f, 3.0f));
+        // vowel filter: two resonances morphing U > O > A > E > I
+        formant = g[gFormant];
+        {
+            static const float f1[] = { 325.0f, 450.0f, 800.0f, 400.0f, 290.0f }, f2[] = { 700.0f, 800.0f, 1150.0f, 2100.0f, 2300.0f };
+            const float v = std::clamp (g[gVowel], 0.0f, 1.0f) * 4.0f; const int i = std::min (3, (int) v); const float t = v - (float) i;
+            const float F1 = f1[i] + (f1[i + 1] - f1[i]) * t, F2 = f2[i] + (f2[i + 1] - f2[i]) * t;
+            fg1 = std::tan (3.14159265f * std::min (F1, 0.45f * sr) / sr); fg2 = std::tan (3.14159265f * std::min (F2, 0.45f * sr) / sr);
+        }
     }
 
     void release() { held = false; if (stage < 3) stage = 3; }
@@ -178,7 +195,7 @@ public:
                 case 1: amp = sus + (amp - sus) * decCoef; if (! held) stage = 3; break;
                 default: amp *= relCoef; if (amp < 1.0e-4f) { active = false; return; } break;
             }
-            fenv *= fDecCoef; penv *= pDecCoef; fmenv *= fmDecCoef;
+            fenv *= fDecCoef; penv *= pDecCoef; fmenv *= fmDecCoef; nenv *= noiseDecCoef;
 
             const float f1 = baseHz * freqMod;
             const float dt1 = std::min (0.45f, f1 / sr);
@@ -195,7 +212,13 @@ public:
             const float wn = (float) (rng >> 8) * (1.0f / 8388608.0f) - 1.0f;
             nz += (wn - nz) * noiseG;
 
-            float base = o1 * (1.0f - 0.6f * mix2) + sb * sub * 0.8f + nz * noise * 2.2f;
+            float base = o1 * (1.0f - 0.6f * mix2) + sb * sub * 0.8f + nz * noise * 2.2f * nenv;
+            if (osc3 > 1.0e-4f)
+            {
+                const float dt3 = std::min (0.45f, f1 * ratio3 / sr);
+                base += morphOsc (ph3, dt3, p.g[gOsc1Shape]) * osc3 * 0.7f;
+                ph3 += dt3; if (ph3 >= 1.0f) ph3 -= 1.0f;
+            }
             if (strMix > 0.001f)
             {
                 // Karplus-Strong style: the oscillators excite a tuned delay loop for a few ms, then it rings on its own
@@ -213,6 +236,11 @@ public:
             float xl = base + o2a * mix2 * 0.8f * (1.0f - strMix), xr = base + o2b * mix2 * 0.8f * (1.0f - strMix);
             xl = filter (xl, s1L, s2L); xr = filter (xr, s1R, s2R);
             if (p.g[gHpCut] > 0.01f) { xl = highpass (xl, h1L, h2L); xr = highpass (xr, h1R, h2R); }
+            if (formant > 0.01f)
+            {
+                xl += formant * (vowel (xl, fa1L, fa2L, fb1L, fb2L) - xl);
+                xr += formant * (vowel (xr, fa1R, fa2R, fb1R, fb2R) - xr);
+            }
             if (drive > 0.01f) { xl = std::tanh (xl * driveG) * driveN; xr = std::tanh (xr * driveG) * driveN; }
             // DC blocker (asymmetric drive, sub)
             const float yl = xl - dcx1 + 0.995f * dc1; dcx1 = xl; dc1 = yl;
@@ -256,6 +284,22 @@ private:
         const float lp = g * bp + s2; s2 = g * bp + lp;
         return hp;
     }
+
+    // two band-passes at the vowel's formants (Q about 6), level-matched
+    float vowel (float x, float& a1, float& a2, float& b1, float& b2) const
+    {
+        auto bp = [] (float in, float g, float& s1, float& s2)
+        {
+            const float k = 0.17f;
+            const float hp = (in - (g + k) * s1 - s2) / (1.0f + g * (g + k));
+            const float b = g * hp + s1; s1 = g * hp + b;
+            const float l = g * b + s2; s2 = g * b + l;
+            return b * k;
+        };
+        return (bp (x, fg1, a1, a2) * 1.0f + bp (x, fg2, b1, b2) * 0.7f) * 3.2f;
+    }
+    float osc3 = 0.0f, ratio3 = 1.0f, ph3 = 0.0f, noiseDecCoef = 1.0f, nenv = 1.0f, formant = 0.0f, fg1 = 0.05f, fg2 = 0.1f;
+    float fa1L = 0, fa2L = 0, fb1L = 0, fb2L = 0, fa1R = 0, fa2R = 0, fb1R = 0, fb2R = 0;
 
     static constexpr int kStrMax = 8192;
     std::array<float, kStrMax> sbuf {};

@@ -47,6 +47,7 @@ int main (int argc, char** argv)
     proc.setPlayConfigDetails (0, 2, 48000.0, 512);
     proc.prepareToPlay (48000.0, 512);
 
+    check ("the Alembic's network is built in", proc.hasNetwork());
     check ("starts empty", ! proc.hasSource() && proc.getNodes().empty());
     check ("no sound without a sample", play (proc, 10, 60, -1, fin) == 0.0);
     check ("Alembic without a sample is refused", ! proc.startAlembic());

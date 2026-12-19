@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "BinaryData.h"
 
 //==============================================================================
 juce::AudioProcessorValueTreeState::ParameterLayout PolymerAudioProcessor::createLayout()
@@ -25,6 +26,7 @@ PolymerAudioProcessor::PolymerAudioProcessor()
     pGate = apvts.getRawParameterValue ("gate");
     pVolume = apvts.getRawParameterValue ("volume");
     formats.registerBasicFormats();
+    net.load (BinaryData::alembic_net_pnet, (size_t) BinaryData::alembic_net_pnetSize);   // without it the Alembic still works, from scratch
     worker.startThread (juce::Thread::Priority::low);
 }
 
@@ -231,7 +233,7 @@ juce::String genesToString (const poly::Patch& p)
 bool genesFromString (const juce::String& str, poly::Patch& p)
 {
     juce::StringArray s; s.addTokens (str, ",", "");
-    if (s.size() != poly::kGenes && s.size() != poly::kGenesV6) return false;   // v6 projects: the new genes keep their defaults (off)
+    if (s.size() != poly::kGenes && s.size() != poly::kGenesV6 && s.size() != poly::kGenesV7) return false;   // older projects: the new genes stay off
     for (int i = 0; i < s.size(); ++i) p.g[(size_t) i] = juce::jlimit (0.0f, 1.0f, s[i].getFloatValue());
     return true;
 }
@@ -670,7 +672,11 @@ void PolymerAudioProcessor::runAlembic (juce::Thread& t, int ep, int fromId)
     const poly::Target target = poly::makeTarget (src);
     if (! target.valid()) return;
 
-    poly::Search search (target, (uint64_t) juce::Time::currentTimeMillis() ^ 0x5bd1e995ull, fromId > 0 ? &start : nullptr);
+    // a new plant: the network's guess gives three islands a head start
+    poly::Patch hint;
+    const bool useHint = fromId == 0 && net.ready();
+    if (useHint) hint = net.guess (target);
+    poly::Search search (target, (uint64_t) juce::Time::currentTimeMillis() ^ 0x5bd1e995ull, fromId > 0 ? &start : nullptr, useHint ? &hint : nullptr);
     std::array<int, poly::Search::kIslands> ids {};
     const float turn = fromId > 0 ? parentAngle - 1.25f : juce::Random::getSystemRandom().nextFloat() * 6.2831853f;
     const float spreadA = fromId > 0 ? 2.5f / (float) (poly::Search::kIslands - 1) : 6.2831853f / (float) poly::Search::kIslands;
@@ -740,11 +746,12 @@ juce::AudioProcessorEditor* PolymerAudioProcessor::createEditor() { return new P
 void PolymerAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
     auto root = std::make_unique<juce::XmlElement> ("PolymerState");
-    root->setAttribute ("version", 7);
+    root->setAttribute ("version", 9);
     if (auto params = apvts.copyState().createXml()) root->addChildElement (params.release());
 
     const juce::ScopedLock sl (lock);
     if (exportDirPath.isNotEmpty()) root->setAttribute ("exportDir", exportDirPath);
+    if (uiWidth.load() > 0) root->setAttribute ("uiWidth", uiWidth.load());
     if (source != nullptr)
     {
         auto* plant = root->createNewChildElement ("Plant");
@@ -780,6 +787,7 @@ void PolymerAudioProcessor::setStateInformation (const void* data, int size)
     if (auto* params = xml->getChildByName (apvts.state.getType()))
         apvts.replaceState (juce::ValueTree::fromXml (*params));
     { const juce::ScopedLock sl (lock); exportDirPath = xml->getStringAttribute ("exportDir"); }
+    uiWidth.store (xml->getIntAttribute ("uiWidth", 0));
 
     // version 6 keeps a "Plant"; older projects kept a "Cloud" of sample variations: only their sample comes back
     auto* plant = xml->getChildByName ("Plant");

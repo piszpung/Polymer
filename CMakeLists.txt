@@ -34,6 +34,10 @@ juce_add_plugin(Polymer
     VST3_CATEGORIES Instrument Synth
     COPY_PLUGIN_AFTER_BUILD FALSE)
 
+# Inter (SIL Open Font License, see Resources/fonts/Inter-LICENSE.txt): the same look on Windows and macOS
+# + the trained first-guess network of the Alembic (tools/ has the dataset generator and the training script)
+juce_add_binary_data(PolymerFonts SOURCES Resources/fonts/Inter-Regular.ttf Resources/fonts/Inter-SemiBold.ttf Resources/alembic_net.pnet)
+
 target_sources(Polymer PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginProcessor.h
@@ -43,6 +47,7 @@ target_sources(Polymer PRIVATE
     Source/Transmuter.h
     Source/Synth.h
     Source/Alembic.h
+    Source/AlembicNet.h
     Source/Dsp.h)
 
 target_compile_definitions(Polymer PUBLIC
@@ -54,6 +59,7 @@ target_compile_definitions(Polymer PUBLIC
 
 target_link_libraries(Polymer
     PRIVATE
+        PolymerFonts
         juce::juce_audio_processors
         juce::juce_audio_formats
     PUBLIC
@@ -67,7 +73,7 @@ if(POLYMER_BUILD_TESTS)
     foreach(t proc_test render_editor junk_test rt_test)
         add_executable(${t} tests/${t}.cpp Source/PluginProcessor.cpp Source/PluginEditor.cpp)
         target_compile_definitions(${t} PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_MP3AUDIOFORMAT=1 JUCE_STANDALONE_APPLICATION=1)
-        target_link_libraries(${t} PRIVATE juce::juce_audio_processors juce::juce_audio_formats juce::juce_recommended_config_flags)
+        target_link_libraries(${t} PRIVATE PolymerFonts juce::juce_audio_processors juce::juce_audio_formats juce::juce_recommended_config_flags)
     endforeach()
     add_executable(alembic_test tests/alembic_test.cpp)
     find_package(Threads REQUIRED)

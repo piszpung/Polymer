@@ -5,7 +5,7 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Sampler.h"
-#include "Alembic.h"
+#include "AlembicNet.h"
 
 // What the editor needs to know about one branch of the plant.
 struct NodeView
@@ -80,6 +80,8 @@ public:
     void setExportDir (const juce::File&);
     juce::String getExportDirName() const;
     juce::File exportSound (int id, const juce::String& baseName) const;   // 24-bit WAV; invalid File on failure
+    int  getUiWidth() const { return uiWidth.load(); }        // editor size, saved with the project (0 = default)
+    void setUiWidth (int w) { uiWidth.store (w); }
     int  getSampleVersion() const { return sampleVersion.load(); }
     int  getPlantVersion() const { return plantVersion.load(); }   // changes whenever branches change
     bool sourceWasTrimmed() const { return trimmed.load(); }
@@ -91,6 +93,7 @@ public:
 
     // test hook: blocks until Alembic has finished
     bool waitUntilIdle (int timeoutMs) const;
+    bool hasNetwork() const { return net.ready(); }
 
 private:
     struct Node
@@ -149,6 +152,7 @@ private:
     std::atomic<int> sampleVersion { 0 }, plantVersion { 0 }, lastTriggerId { 0 }, selectedForAudio { 0 };
     std::atomic<uint32_t> triggerCount { 0 };
     std::atomic<bool> trimmed { false }, hasAudioSource { false };
+    std::atomic<int> uiWidth { 0 };
     std::atomic<float> outPeak { 0.0f }, holdSecondsForAudio { 1.0f };
     poly::Sampler sampler;
     poly::SynthEngine synth;
@@ -159,6 +163,7 @@ private:
     std::atomic<float>* pGate = nullptr;
     std::atomic<float>* pVolume = nullptr;
     juce::AudioFormatManager formats;
+    poly::net::Mlp net;                                        // the Alembic's trained first guess (read-only after construction)
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PolymerAudioProcessor)
 };

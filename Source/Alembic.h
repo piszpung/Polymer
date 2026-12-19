@@ -32,6 +32,8 @@ struct Target
     std::vector<float> tonal;       // frames, 0 = noise .. 1 = clear partials
     std::vector<float> bright;      // frames, centre of energy in bands
     std::vector<float> weight;      // frames, how much each frame counts
+    std::vector<float> mfcc;        // frames x kCeps: the spectral shape as the ear groups it (timbre), loudness removed
+    static constexpr int kCeps = 12;
     std::array<float, kBands> avg {};
     float specMax = 0.0f;
     float rms = 0.0f, root = 0.0f, flatness = 0.0f, centroid = 1000.0f, attack = 0.01f, decay = 0.5f, sustain = 0.5f;
@@ -41,6 +43,26 @@ struct Target
 
 namespace gp
 {
+// MFCC 1..12 from the 32 mel bands in dB (a DCT-II); c0 (overall loudness) is left out, it is compared separately
+inline void mfccOf (const std::vector<float>& spec, int frames, float floorDb, std::vector<float>& out)
+{
+    static const auto table = []
+    {
+        std::array<float, Target::kCeps * Target::kBands> t {};
+        for (int k = 0; k < Target::kCeps; ++k)
+            for (int b = 0; b < Target::kBands; ++b) t[(size_t) (k * Target::kBands + b)] = (float) (std::cos (3.14159265358979 * (k + 1) * (b + 0.5) / Target::kBands) * 2.0 / Target::kBands);
+        return t;
+    }();
+    out.assign ((size_t) frames * Target::kCeps, 0.0f);
+    for (int f = 0; f < frames; ++f)
+        for (int k = 0; k < Target::kCeps; ++k)
+        {
+            float acc = 0.0f;
+            for (int b = 0; b < Target::kBands; ++b) acc += std::max (floorDb, spec[(size_t) (f * Target::kBands + b)]) * table[(size_t) (k * Target::kBands + b)];
+            out[(size_t) (f * Target::kCeps + k)] = acc;
+        }
+}
+
 inline float fastLog2 (float x)
 {
     uint32_t u; std::memcpy (&u, &x, 4);
@@ -180,6 +202,7 @@ inline Target makeTarget (const Audio& src)
         for (int f = 0; f < t.frames; ++f) { acc += std::pow (10.0, t.spec[(size_t) f * Target::kBands + b] / 10.0) * t.weight[(size_t) f]; w += t.weight[(size_t) f]; }
         t.avg[(size_t) b] = 10.0f * std::log10 ((float) (acc / w) + 1.0e-12f);
     }
+    gp::mfccOf (t.spec, t.frames, t.specMax - 60.0f, t.mfcc);
     int peakF = 0; for (int f = 0; f < t.frames; ++f) if (t.loud[(size_t) f] > t.loud[(size_t) peakF]) peakF = f;
     t.attack = std::max (0.001f, (float) (peakF * Target::kHop / Target::kRate));
     int dF = peakF; while (dF < t.frames - 1 && t.loud[(size_t) dF] > lmax - 20.0f) ++dF;
@@ -200,8 +223,17 @@ class Evaluator
 public:
     explicit Evaluator (const Target& t) : tg (t) {}
 
-    float distance (Patch& p)
+    // the pieces of the distance (all roughly in dB): spectrogram, loudness curve, average spectrum, tonal/noisy, brightness, timbre (MFCC)
+    struct Parts { float spec = 999, loud = 0, avg = 0, tonal = 0, bright = 0, mfcc = 0; bool ok = false; };
+    static float v8Score (const Parts& q) { return q.spec + 0.7f * q.loud + 0.5f * q.avg + 12.0f * q.tonal + 0.8f * q.bright; }
+    static float score (const Parts& q, float mfccWeight) { return v8Score (q) + mfccWeight * q.mfcc; }
+    float mfccWeight = 0.6f;
+
+    float distance (Patch& p) { const Parts q = parts (p); return q.ok ? score (q, mfccWeight) : 999.0f; }
+
+    Parts parts (Patch& p)
     {
+        Parts out;
         p.level = 1.0f;
         // render a little longer, then cut off the start the same way as the sample's (slow attacks line up)
         const int extra = tg.samples / 4;
@@ -211,7 +243,7 @@ public:
         const size_t on = std::min ((size_t) extra, gp::onsetOf (full.data(), full.size()));
         mono.assign (full.begin() + (long) on, full.begin() + (long) on + tg.samples);
         float pk = 0.0f; for (float v : mono) pk = std::max (pk, std::fabs (v));
-        if (pk < 1.0e-6f || ! std::isfinite (pk)) return 999.0f;
+        if (pk < 1.0e-6f || ! std::isfinite (pk)) return out;
         a.sr = Target::kRate; a.ch[0] = mono; a.ch[1] = mono;
         const float r = activeRms (a);
         const float gain = r > 1.0e-7f ? tg.rms / r : 1.0f;
@@ -242,7 +274,18 @@ public:
         double ad = 0.0;
         for (int b = 0; b < Target::kBands; ++b)
             ad += std::fabs (std::max (floorDb, tg.avg[(size_t) b]) - std::max (floorDb, 10.0f * std::log10 ((float) (av[(size_t) b] / ws) + 1.0e-12f)));
-        return (float) (sd / ws + 0.7 * ld / ws + 0.5 * ad / Target::kBands + 12.0 * td / ws + 0.8 * bd / ws);
+        // timbre: MFCC difference per frame, the low coefficients (overall shape) count more than the fine ones
+        gp::mfccOf (spec, tg.frames, floorDb, mf);
+        double md = 0.0;
+        for (int f = 0; f < tg.frames; ++f)
+        {
+            double fs = 0.0;
+            for (int k = 0; k < Target::kCeps; ++k) fs += std::fabs (tg.mfcc[(size_t) (f * Target::kCeps + k)] - mf[(size_t) (f * Target::kCeps + k)]) * (k < 4 ? 1.5 : 1.0);
+            md += tg.weight[(size_t) f] * fs / Target::kCeps;
+        }
+        out.spec = (float) (sd / ws); out.loud = (float) (ld / ws); out.avg = (float) (ad / Target::kBands);
+        out.tonal = (float) (td / ws); out.bright = (float) (bd / ws); out.mfcc = (float) (md / ws); out.ok = true;
+        return out;
     }
 
     // distance -> 0..100 % "match"
@@ -251,7 +294,7 @@ public:
 private:
     const Target& tg;
     gp::Analyser an;
-    std::vector<float> L, R, full, mono, spec, loud, tonal, bright;
+    std::vector<float> L, R, full, mono, spec, loud, tonal, bright, mf;
     Audio a;
 };
 
@@ -412,8 +455,9 @@ class Search
 public:
     static constexpr int kIslands = 6;
 
-    // start: optional patch to distil from (its island means start there, close by)
-    Search (const Target& t, uint64_t seed, const Patch* start = nullptr) : tg (t)
+    // start: optional patch to distil from (every island starts there, close by)
+    // hint: optional first guess of the neural network: islands 0 and 1 start from it, island 2 near it, the rest from scratch
+    Search (const Target& t, uint64_t seed, const Patch* start = nullptr, const Patch* hint = nullptr) : tg (t)
     {
         for (int i = 0; i < kIslands; ++i)
         {
@@ -421,6 +465,7 @@ public:
             s.ev = std::make_unique<Evaluator> (t);
             s.rng = Rng (seed + (uint64_t) i * 7919u);
             if (start) { s.seeded = true; s.best = *start; }
+            else if (hint && i < 3) { s.hinted = true; s.best = *hint; s.hintSpread = i == 2 ? 0.12f : 0.0f; }
         }
         { const int hc = (int) std::thread::hardware_concurrency(); threads = std::clamp (hc <= 2 ? hc : hc - 1, 1, kIslands); }   // leave a core for the host
     }
@@ -435,11 +480,16 @@ public:
     // final touch: try every gene a step up and down, keep what helps (coordinate descent)
     void polish (float step) { forEachIsland ([this, step] (int i) { polishIsland (i, step); }); }
 
+    // test switches: the v8 synth (no osc 3 / vowel / noise envelope) and the weight of the timbre (MFCC) term
+    bool v9Genes = true;
+    void setMfccWeight (float w) { for (auto& i : isl) i.ev->mfccWeight = w; }
+
     int rounds = 0;
     struct Island
     {
         Patch best; float d = 1.0e9f;
-        bool started = false, seeded = false;
+        bool started = false, seeded = false, hinted = false;
+        float hintSpread = 0.0f;
         int stall = 0;
         Cma cma;
         std::unique_ptr<Evaluator> ev;
@@ -472,6 +522,7 @@ private:
         Patch p;
         for (int i = 0; i < kGenes; ++i) p.g[(size_t) i] = (float) x[(size_t) i];
         if (! tg.pitched) p.g[gFine] = 0.5f;
+        if (! v9Genes) { const Patch d; for (int g = kGenesV7; g < kGenes; ++g) p.g[(size_t) g] = d.g[(size_t) g]; }
         p.root = searchRoot() ? (float) (-30.0 + 54.0 * x[(size_t) kGenes]) : tg.root;
         return p;
     }
@@ -500,6 +551,13 @@ private:
         p.g[gString] = rng.chance (0.5f) ? rng.range (0.4f, 1.0f) : 0.0f;
         p.g[gStringDecay] = jit (inv (tg.decay * 3.0f, 0.05f, 8.0f), 0.15f);
         p.g[gHpCut] = rng.uni() * rng.uni() * 0.5f;
+        if (! v9Genes) { const Patch d; for (int g = kGenesV7; g < kGenes; ++g) p.g[(size_t) g] = d.g[(size_t) g]; }
+        else
+        {
+            p.g[gOsc3Level] = rng.chance (0.4f) ? rng.uni() : 0.0f;
+            p.g[gFormant] = rng.chance (0.3f) ? rng.uni() : 0.0f;
+            p.g[gNoiseDecay] = rng.chance (0.5f) ? 1.0f : rng.uni();
+        }
         p.root = tg.pitched ? tg.root : rng.range (-24.0f, 12.0f);
         return p;
     }
@@ -513,6 +571,21 @@ private:
             {
                 Patch c = s.best; s.d = s.ev->distance (c); s.best = c;
                 s.cma.init (encode (s.best), 0.08, s.rng.next());
+            }
+            else if (s.hinted)
+            {
+                Patch h = s.best;
+                if (! v9Genes) { const Patch d; for (int g = kGenesV7; g < kGenes; ++g) h.g[(size_t) g] = d.g[(size_t) g]; }
+                if (! tg.pitched) h.root = s.rng.range (-24.0f, 12.0f);
+                s.d = 1.0e9f;
+                for (int k = 0; k < (s.hintSpread > 0.0f ? 6 : 1); ++k)
+                {
+                    Patch c = h;
+                    if (k > 0 || s.hintSpread > 0.0f) for (auto& v : c.g) v = std::clamp (v + (s.rng.uni() - 0.5f) * 2.0f * s.hintSpread, 0.0f, 1.0f);
+                    const float d = s.ev->distance (c);
+                    if (d < s.d) { s.d = d; s.best = c; }
+                }
+                s.cma.init (encode (s.best), i == 0 ? 0.12 : 0.18, s.rng.next());
             }
             else
             {

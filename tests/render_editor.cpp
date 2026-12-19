@@ -58,8 +58,13 @@ int main (int argc, char** argv)
     run (ed, proc, 0.8f);
     shot (ed, dir.getChildFile ("5b_dna.png"));
     ed.showDna (false);
-    ed.setSize (1350, 900);
+    ed.setScale (1.5f);
     run (ed, proc, 0.3f);
     shot (ed, dir.getChildFile ("6_resized_150.png"));
+    std::printf ("%s  scale 150%% is saved in the project (%d px)\n", proc.getUiWidth() == 1350 ? "PASS" : "FAIL", proc.getUiWidth());
+    juce::MemoryBlock st; proc.getStateInformation (st);
+    PolymerAudioProcessor p2; p2.setStateInformation (st.getData(), (int) st.getSize());
+    std::unique_ptr<juce::AudioProcessorEditor> e2 (p2.createEditor());
+    std::printf ("%s  a reopened project opens at the saved size (%d x %d)\n", e2->getWidth() == 1350 ? "PASS" : "FAIL", e2->getWidth(), e2->getHeight());
     return 0;
 }

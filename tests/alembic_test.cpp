@@ -1,6 +1,8 @@
 // Alembic test (no JUCE): the search must get much closer to each sample than random patches do, in a few seconds.
 // usage: alembic_test [rounds]
-#include "../Source/Alembic.h"
+#include "../Source/AlembicNet.h"
+#include <fstream>
+#include <iterator>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -90,8 +92,81 @@ int realMain (int argc, char** argv)
     return fails;
 }
 
+static net::Mlp gNet;
+static bool loadNet (const char* path)
+{
+    std::ifstream f (path, std::ios::binary);
+    std::vector<char> d ((std::istreambuf_iterator<char> (f)), std::istreambuf_iterator<char>());
+    return ! d.empty() && gNet.load (d.data(), d.size());
+}
+
+// how good is the network's guess alone, against the old start (best of 12 guesses read off the analysis)?
+static int guessTest()
+{
+    const char* names[] = { "pluck", "kick", "snare", "pad", "synth" };
+    double sn = 0, sg = 0;
+    for (int kind = 0; kind < 5; ++kind)
+    {
+        const Audio a = make (kind); const Target t = makeTarget (a);
+        Evaluator ev (t);
+        Patch g = gNet.guess (t); const float dn = ev.distance (g);
+        Search s (t, 1234); s.round();
+        float dg = 1e9f; for (int k = 0; k < Search::kIslands; ++k) dg = std::min (dg, s.island (k).d);
+        sn += dn; sg += dg;
+        std::printf ("%-6s network guess %6.2f   old start (best of 72 guesses) %6.2f\n", names[kind], dn, dg);
+    }
+    std::printf ("mean   network guess %6.2f   old start %6.2f   (lower = closer)\n", sn / 5, sg / 5);
+    return 0;
+}
+
+// A = v8 (old synth, old measure), B = new synth, old measure, C = new synth + timbre measure, D = C + network start (v9)
+static uint64_t gBaseSeed = 1234;
+static int bench (int rounds, int seeds = 1)
+{
+    const char* names[] = { "pluck", "kick", "snare", "pad", "synth" };
+    const int ncfg = gNet.ready() ? 4 : 3;
+    std::printf ("%-6s | %-21s | %-21s | %-21s | %-21s\n", "", "A v8", "B +synth", "C +synth +MFCC", "D +network");
+    std::printf ("%-6s | %-10s %-10s | %-10s %-10s | %-10s %-10s | %-10s %-10s\n", "sound", "v8 score", "timbre", "v8 score", "timbre", "v8 score", "timbre", "v8 score", "timbre");
+    double sum[4][2] = {};
+    for (int kind = 0; kind < 5; ++kind)
+    {
+        const Audio a = make (kind);
+        const Target t = makeTarget (a);
+        std::printf ("%-6s", names[kind]);
+        for (int cfg = 0; cfg < ncfg; ++cfg)
+        {
+            double v8 = 0, tb = 0;
+            for (int sd = 0; sd < seeds; ++sd)
+            {
+                const Patch hint = cfg == 3 ? gNet.guess (t) : Patch();
+                Search s (t, gBaseSeed + 977 * (uint64_t) sd, nullptr, cfg == 3 ? &hint : nullptr);
+                s.v9Genes = cfg > 0;
+                s.setMfccWeight (cfg >= 2 ? 0.6f : 0.0f);
+                for (int i = 0; i < rounds; ++i) s.round();
+                s.polish (0.05f);
+                int bi = 0; for (int k = 1; k < Search::kIslands; ++k) if (s.island (k).d < s.island (bi).d) bi = k;
+                Patch p = s.island (bi).best; Evaluator judge (t);
+                const auto q = judge.parts (p);
+                v8 += Evaluator::v8Score (q) / seeds; tb += q.mfcc / seeds;
+            }
+            sum[cfg][0] += v8; sum[cfg][1] += tb;
+            std::printf (" | %-10.2f %-10.2f", v8, tb);
+            std::fflush (stdout);
+        }
+        std::printf ("\n");
+    }
+    std::printf ("%-6s", "mean");
+    for (int cfg = 0; cfg < ncfg; ++cfg) std::printf (" | %-10.2f %-10.2f", sum[cfg][0] / 5, sum[cfg][1] / 5);
+    std::printf ("\n(lower = closer; 'v8 score' = the old measure, 'timbre' = MFCC difference)\n");
+    return 0;
+}
+
 int main (int argc, char** argv)
 {
+    if (argc > 4 && std::string (argv[1]) == "bench") loadNet (argv[4]);
+    if (argc > 5) gBaseSeed = (uint64_t) std::atoll (argv[5]);
+    if (argc > 2 && std::string (argv[1]) == "bench") return bench (std::atoi (argv[2]), argc > 3 ? std::atoi (argv[3]) : 1);
+    if (argc > 2 && std::string (argv[1]) == "guess") { if (! loadNet (argv[2])) { std::printf ("no network\n"); return 1; } return guessTest(); }
     if (argc > 1 && std::string (argv[1]) == "hand")
     {
         const Audio a = make (0); const Target t = makeTarget (a); Evaluator ev (t);

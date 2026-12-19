@@ -66,3 +66,25 @@ Testy: `cmake -DPOLYMER_BUILD_TESTS=ON`, potem `proc_test sample.wav`, `rt_test 
   Keep only this branch, Delete this branch. Prawy klik na kolbę: zagraj sampla / Alembic.
 - Pasek DNA jest schowany (przycisk **DNA** po lewej go wysuwa), roślina ma więcej miejsca.
 - Projekty z v6 otwierają się ze wszystkimi gałęziami (nowe geny są wtedy wyłączone).
+
+## Zmiany (wersja 8): wygląd "Orbita"
+- Minimalistyczny wygląd jak przyrząd: prawie czarne tło, roślina z cienkich białych linii na orbitach z podziałką, liście jako kwadraty,
+  zaznaczony liść na limonkowo. Wszystkie kontrolki to słowa w pasku na dole (ALEMBIC, MUTATE, MUTATION, VOLUME, NOTE CUT, RESET, DNA, SCALE, GRAB SAMPLE).
+  MUTATION i VOLUME zmieniasz przeciągając w lewo/prawo (Shift = dokładnie, dwuklik = domyślne). Sampel: przeciągnij w dowolne miejsce okna albo kliknij nazwę pliku u góry.
+- Czcionka **Inter** (w stylu Apple, licencja SIL OFL w Resources/fonts) jest wbudowana, więc wtyczka wygląda tak samo na Windows i macOS.
+- **SCALE**: wybór rozmiaru okna 75 / 100 / 125 / 150 / 175 / 200 %; rozmiar zapisuje się w projekcie (rożek do przeciągania też działa).
+- DNA otwiera się jako cienki panel nad paskiem.
+
+## Zmiany (wersja 9): bogatszy syntezator, miara barwy, sieć neuronowa
+- **Syntezator**: trzeci oscylator (własny interwał), filtr formantowy (samogłoski U-O-A-E-I) i osobna obwiednia szumu.
+- **Miara barwy (MFCC)**: Alembic porównuje też barwę tak, jak grupuje ją ucho, a nie tylko widmo.
+- **Sieć neuronowa (próbna)**: mała sieć wytrenowana na 80 000 losowych brzmieniach syntezatora Polymera patrzy na sampla
+  i proponuje ustawienia; trzy z sześciu hodowli Alembica startują od jej propozycji, trzy od zera (żeby wyniki się różniły).
+  Wynik (ta sama liczba prób, 2 pomiary): dopasowanie średnio o 7-9 % bliższe niż w v8 (stopa, werbel, struna najwięcej;
+  pad raz lepiej, raz gorzej). Sama propozycja sieci, bez dalszego szukania, jest jeszcze słaba: to dopiero próbny trening.
+  Większy zbiór (setki tysięcy przykładów) i większa sieć powinny dać więcej.
+- Uczciwie: sam bogatszy syntezator i miara MFCC, bez sieci, dały w testach wynik na remis (więcej ustawień = trudniej szukać
+  w tym samym czasie); dopiero z siecią całość jest lepsza od v8.
+- Procent dopasowania liczy się teraz z barwą, więc liczby nie są wprost porównywalne z v8.
+- Projekty z v6-v8 otwierają się normalnie (nowe geny są wtedy wyłączone).
+- Folder tools/: generator danych (nn_dataset.cpp) i skrypt treningu (train_alembic_net.py) do przyszłego, większego treningu.
