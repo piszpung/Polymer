@@ -114,3 +114,10 @@ Testy: `cmake -DPOLYMER_BUILD_TESTS=ON`, potem `proc_test sample.wav`, `rt_test 
 - Wygląd: kremowy papier, ciemnozielone nieregularne gałęzie z kolcami, rosnące w nierównym tempie; dźwięki to kółka
   (zaznaczony czerwony), wokół nasiona czerwony pierścień postępu; małe słowa na dolnym pasku (pole klikania = sam napis).
 - Prawy klik na dźwięku: Play, Mutate from here, Keep only this branch, Delete this branch.
+
+## Instalacja (od wersji 11)
+Po każdej zmianie w repozytorium GitHub sam buduje instalatory i wrzuca je na stronę **Releases** jako "Polymer (latest)":
+- Windows: `Polymer-Setup-Windows.exe`: wtyczka trafia do `C:\Program Files\Common Files\VST3`; odinstalowanie przez
+  Ustawienia > Aplikacje ("Polymer (VST3)").
+- macOS: `Polymer-Setup-macOS.pkg` (VST3 i AU do `/Library/Audio/Plug-Ins`); przy pierwszym otwarciu: prawy klik > Otwórz.
+Potem w FL Studio: Options > Manage plugins > Find plugins.

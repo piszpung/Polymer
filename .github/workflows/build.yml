@@ -2,8 +2,9 @@ name: Build Polymer (Windows + macOS)
 
 # This file goes to .github/workflows/build.yml in the Polymer repository.
 # The repository root contains CMakeLists.txt, Source/ (and optionally tests/). JUCE is fetched during the build.
-#   - every push / manual run: builds and uploads the plugin as an artifact
-#   - push a tag like v1.0.0: also creates a GitHub Release with the Windows and macOS zips
+#   - every push / manual run: builds the installers (Windows .exe, macOS .pkg)
+#     and puts them on the Releases page as "Polymer (latest)": download the installer there, no zip
+#   - push a tag like v1.0.0: also creates a release of its own for that version
 
 on:
   push:
@@ -25,7 +26,7 @@ jobs:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Fetch JUCE 8.0.12
         run: git clone --depth 1 --branch 8.0.12 https://github.com/juce-framework/JUCE.git JUCE
@@ -36,42 +37,62 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel
 
-      # ---- Windows ----
-      - name: Zip (Windows)
+      # ---- Windows: installer (Inno Setup) ----
+      - name: Installer (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          POLY_VERSION: 1.11.${{ github.run_number }}
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path "build/${env:PLUGIN_NAME}_artefacts/Release/VST3/${env:PLUGIN_NAME}.vst3" -DestinationPath "dist/${env:PLUGIN_NAME}-Windows-VST3.zip"
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc installer\Polymer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # ---- macOS: ad-hoc signature (enough to run on your own Mac).
+      # ---- macOS: ad-hoc signature (enough to run on your own Mac) and a .pkg installer.
       # For selling: replace "-" with your Developer ID and add notarization (needs the Apple Developer account).
-      - name: Sign ad-hoc and zip (macOS)
+      - name: Sign ad-hoc and build the installer (macOS)
         if: runner.os == 'macOS'
         run: |
-          codesign --force --deep -s - "build/${PLUGIN_NAME}_artefacts/Release/VST3/${PLUGIN_NAME}.vst3"
-          codesign --force --deep -s - "build/${PLUGIN_NAME}_artefacts/Release/AU/${PLUGIN_NAME}.component"
-          mkdir -p dist/pkg
-          cp -R "build/${PLUGIN_NAME}_artefacts/Release/VST3/${PLUGIN_NAME}.vst3" dist/pkg/
-          cp -R "build/${PLUGIN_NAME}_artefacts/Release/AU/${PLUGIN_NAME}.component" dist/pkg/
-          ditto -c -k --keepParent dist/pkg "dist/${PLUGIN_NAME}-macOS.zip"
+          V="1.11.${{ github.run_number }}"
+          A="build/${PLUGIN_NAME}_artefacts/Release"
+          codesign --force --deep -s - "$A/VST3/${PLUGIN_NAME}.vst3"
+          codesign --force --deep -s - "$A/AU/${PLUGIN_NAME}.component"
+          mkdir -p dist root/vst3 root/au
+          cp -R "$A/VST3/${PLUGIN_NAME}.vst3" root/vst3/
+          cp -R "$A/AU/${PLUGIN_NAME}.component" root/au/
+          for k in vst3 au; do
+            pkgbuild --analyze --root root/$k comp-$k.plist
+            plutil -replace 0.BundleIsRelocatable -bool NO comp-$k.plist
+          done
+          pkgbuild --root root/vst3 --component-plist comp-vst3.plist --identifier com.piszpung.polymer.vst3 --version "$V" --install-location /Library/Audio/Plug-Ins/VST3 vst3.pkg
+          pkgbuild --root root/au --component-plist comp-au.plist --identifier com.piszpung.polymer.au --version "$V" --install-location /Library/Audio/Plug-Ins/Components au.pkg
+          productbuild --package vst3.pkg --package au.pkg "dist/${PLUGIN_NAME}-Setup-macOS.pkg"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: ${{ env.PLUGIN_NAME }}-${{ runner.os }}
-          path: dist/*.zip
+          path: dist/*
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           path: dist
           merge-multiple: true
-      - name: Create release
+      - name: Put the installers on the Releases page
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "${{ github.ref_name }}" dist/*.zip --repo "${{ github.repository }}" --title "${{ env.PLUGIN_NAME }} ${{ github.ref_name }}" --generate-notes
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            gh release create "${{ github.ref_name }}" dist/* --repo "${{ github.repository }}" --title "${{ env.PLUGIN_NAME }} ${{ github.ref_name }}" --generate-notes
+          else
+            gh release delete latest --repo "${{ github.repository }}" --yes --cleanup-tag || true
+            gh release create latest dist/* --repo "${{ github.repository }}" --target "${{ github.sha }}" --latest \
+              --title "${{ env.PLUGIN_NAME }} (latest)" \
+              --notes "Newest build (${{ github.sha }}). Windows: Polymer-Setup-Windows.exe. macOS: Polymer-Setup-macOS.pkg."
+          fi
