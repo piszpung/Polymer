@@ -418,7 +418,7 @@ void PolymerAudioProcessor::mutate()
     { const juce::ScopedLock sl (lock); parent = selected; base = r.nextFloat() * 6.2831853f; if (const Node* p = findLocked (parent); p != nullptr && p->id > 0) base = p->angle; }
     const float len = 0.12f + 0.85f * pMutation->load() * 0.01f;
     const int count = kMutateMin + r.nextInt (kMutateMax - kMutateMin + 1);
-    const float fan = parent == 0 ? 6.2831853f * (1.0f - 1.0f / (float) count) : 1.5f + 0.5f * r.nextFloat();
+    const float fan = parent == 0 ? 6.2831853f * (1.0f - 1.0f / (float) count) : (float) (count - 1) * (0.55f + 0.15f * r.nextFloat());   // room between the new branches
     int last = -1;
     for (int i = 0; i < count; ++i)
     {
@@ -724,40 +724,49 @@ void PolymerAudioProcessor::growFirst (juce::Thread& t, int ep)
     for (auto& d : due) d = 0.12f + 0.8f * rnd.nextFloat();
     std::sort (due.begin(), due.end()); due[kMain - 1] = 1.0f;
     std::array<int, kMain> kids {}; kids.fill (1);
-    for (int k = kMain; k < kFirstTotal - kMain; ++k) ++kids[(size_t) rnd.nextInt (kMain)];
+    for (int k = kMain; k < kFirstTotal - kMain;)       // 1..4 variations each, so none of them is crowded
+        if (auto& c = kids[(size_t) rnd.nextInt (kMain)]; c < 4) { ++c; ++k; }
     std::array<bool, poly::Search::kIslands> used {};
 
-    struct Pending { Node nd; double at; };
-    std::vector<Pending> pending;
-    int published = 0;
+    // finished sounds wait in a queue and come out in bursts of uneven size and timing (1, then 3, then 6, then 2 ...)
+    struct Ready { Node nd; int parentKey; };            // parentKey: index in `made` of its parent, -1 = the seed
+    std::vector<Ready> queue;
+    std::vector<int> made;                               // id of every published sound, by key (0 = not yet / gone)
+    int published = 0, keys = 0;
     const double t0 = juce::Time::getMillisecondCounterHiRes();
     auto now = [&] { return (juce::Time::getMillisecondCounterHiRes() - t0) / 1000.0; };
-    auto put = [&] (Node nd) -> bool
+    auto pickBurst = [&] { static const int sizes[] = { 1, 2, 2, 3, 3, 4, 5, 6 }; return sizes[rnd.nextInt (8)]; };
+    int burst = 1;                                       // the very first sound comes alone
+    double nextAt = 0.0;
+    std::vector<std::pair<int, int>> keyOfQueue;         // (queue position -> key)
+    auto release = [&] (bool finishing) -> bool
     {
-        const juce::ScopedLock sl (lock);
-        if (ep != epoch) return false;
-        nd.id = nextId++;
-        nodes.push_back (nd);
-        pruneLocked();
-        ++published;
-        growProgress.store (std::min (0.99f, (float) published / (float) kFirstTotal));
-        return true;
-    };
-    auto flush = [&] (bool all) -> bool
-    {
-        for (size_t i = 0; i < pending.size();)
-            if (all || pending[i].at <= now())
+        if (queue.empty() || now() < nextAt) return true;
+        if ((int) queue.size() < burst && ! finishing) return true;
+        const int nOut = std::min (burst, (int) queue.size());
+        {
+            const juce::ScopedLock sl (lock);
+            if (ep != epoch) return false;
+            for (int k = 0; k < nOut; ++k)
             {
-                const juce::ScopedLock sl (lock);
-                Node nd = pending[i].nd;
-                if (findLocked (nd.parent) == nullptr) { pending.erase (pending.begin() + (long) i); continue; }   // its parent was deleted meanwhile
-                pending.erase (pending.begin() + (long) i);
-                if (! put (nd)) return false;
-                bump();
+                Ready rd = queue.front(); queue.erase (queue.begin());
+                const int key = keyOfQueue.front().second; keyOfQueue.erase (keyOfQueue.begin());
+                rd.nd.parent = rd.parentKey < 0 ? 0 : made[(size_t) rd.parentKey];
+                if (rd.parentKey >= 0 && (rd.nd.parent == 0 || findLocked (rd.nd.parent) == nullptr)) continue;   // its parent was deleted meanwhile
+                rd.nd.id = nextId++;
+                made[(size_t) key] = rd.nd.id;
+                nodes.push_back (rd.nd);
+                ++published;
             }
-            else ++i;
+            pruneLocked();
+            growProgress.store (std::min (0.99f, (float) published / (float) kFirstTotal));
+        }
+        bump();
+        burst = pickBurst();
+        nextAt = now() + 0.5 + 1.4 * rnd.nextFloat();
         return true;
     };
+    auto enqueue = [&] (const Node& nd, int parentKey) { const int key = keys++; made.push_back (0); queue.push_back ({ nd, parentKey }); keyOfQueue.push_back ({ (int) queue.size() - 1, key }); return key; };
 
     const double budget = kAlembicSeconds;
     int frozen = 0;
@@ -766,7 +775,7 @@ void PolymerAudioProcessor::growFirst (juce::Thread& t, int ep)
         if (t.threadShouldExit()) return;
         { const juce::ScopedLock sl (lock); if (ep != epoch) return; }
         search.round();
-        if (! flush (false)) return;
+        if (! release (false)) return;
         while (frozen < kMain && (now() >= due[(size_t) frozen] * budget || r >= 90) && r >= 2 + frozen)
         {
             int bi = -1;
@@ -774,38 +783,38 @@ void PolymerAudioProcessor::growFirst (juce::Thread& t, int ep)
                 if (! used[(size_t) i] && (bi < 0 || search.island (i).d < search.island (bi).d)) bi = i;
             used[(size_t) bi] = true;
             for (float step : { 0.08f, 0.03f }) search.polishOne (bi, step);
-            Node nd; nd.parent = 0; nd.gen = 1; nd.geno = true; nd.patch = search.island (bi).best;
+            Node nd; nd.gen = 1; nd.geno = true; nd.patch = search.island (bi).best;
             nd.match = poly::Evaluator::matchPercent (search.island (bi).d);
             nd.angle = dirs[(size_t) frozen]; nd.length = 0.45f + 0.55f * rnd.nextFloat();
-            if (! put (nd)) return;
-            int parentId; { const juce::ScopedLock sl (lock); parentId = nextId - 1; }
-            bump();
-            // its variations, a moment later (the angle is the direction of the change, as when you drag a branch out)
+            const int mainKey = enqueue (nd, -1);
+            // its variations, fanned out with room between them (the angle is the direction of the change, as when you drag a branch out)
             const int nk = kids[(size_t) frozen];
+            const float gap = 0.55f + 0.2f * rnd.nextFloat();
             for (int c = 0; c < nk; ++c)
             {
-                const float ang = nd.angle + (nk == 1 ? 0.0f : ((float) c / (float) (nk - 1) - 0.5f)) * (1.2f + 0.6f * rnd.nextFloat()) + (rnd.nextFloat() - 0.5f) * 0.35f;
+                const float ang = nd.angle + ((float) c - 0.5f * (float) (nk - 1)) * gap + (rnd.nextFloat() - 0.5f) * 0.2f;
                 const float len = std::clamp (0.12f + 0.85f * mut, 0.08f, 1.0f) * (0.75f + 0.5f * rnd.nextFloat());
                 poly::Patch best; float bd = 1.0e9f;
                 for (int k = 0; k < 3; ++k)
                 {
-                    poly::Patch q = poly::mutate (nd.patch, (uint32_t) rnd.nextInt(), ang + (rnd.nextFloat() - 0.5f) * 0.3f, len);
+                    poly::Patch q = poly::mutate (nd.patch, (uint32_t) rnd.nextInt(), ang + (rnd.nextFloat() - 0.5f) * 0.2f, len);
                     const float d = judge.distance (q);
                     if (d < bd) { bd = d; best = q; }
                 }
-                Node kid; kid.parent = parentId; kid.gen = 2; kid.patch = best; kid.match = poly::Evaluator::matchPercent (bd);
+                Node kid; kid.gen = 2; kid.patch = best; kid.match = poly::Evaluator::matchPercent (bd);
                 kid.angle = ang; kid.length = len;
-                pending.push_back ({ kid, now() + 0.3 + 1.2 * rnd.nextFloat() });
+                enqueue (kid, mainKey);
             }
             ++frozen;
+            if (! release (false)) return;
         }
     }
-    // the last variations
-    while (! pending.empty())
+    // the rest, still in bursts
+    while (! queue.empty())
     {
         if (t.threadShouldExit()) return;
         { const juce::ScopedLock sl (lock); if (ep != epoch) return; }
-        if (! flush (false)) return;
+        if (! release (true)) return;
         t.wait (25);
     }
     // nothing picked while it grew: the closest match becomes the selected sound

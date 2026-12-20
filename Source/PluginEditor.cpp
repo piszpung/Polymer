@@ -104,7 +104,7 @@ void Main::sync()
             a.cum[0] = 0.0f;
             for (int k = 1; k < 9; ++k) { const float v = r.next() < 0.18f ? 0.12f + 0.15f * r.next() : 0.35f + 1.3f * r.next(); a.cum[(size_t) k] = a.cum[(size_t) k - 1] + v; }
             for (auto& c : a.cum) c /= a.cum[8];
-            a.age = firstSync ? 1000.0f : -0.13f * (float) fresh++;   // branches that come together start one after another
+            a.age = firstSync ? 1000.0f : -0.25f * r.next() - 0.02f * (float) fresh++;   // branches that come together grow together, a little out of step
             anims[n.id] = a;
             if (firstSync) { l.grow = 1.0f; l.ready = 10.0f; }
         }
@@ -172,7 +172,7 @@ void Main::layoutLeaves()
     for (auto& l : leaves)
     {
         l.base = posOf (l.parent);
-        l.tip = l.base + juce::Point<float> (std::cos (l.angle), std::sin (l.angle)) * (std::clamp (l.length, 0.32f, 1.0f) * branchLen (l.gen));
+        l.tip = l.base + juce::Point<float> (std::cos (l.angle), std::sin (l.angle)) * ((l.gen <= 1 ? std::clamp (l.length, 0.32f, 1.0f) : 0.3f + 0.6f * std::clamp (l.length, 0.0f, 1.0f)) * branchLen (l.gen));
         if (l.pts.empty() || l.pathBase.getDistanceFrom (l.base) > 0.5f || l.pathTip.getDistanceFrom (l.tip) > 0.5f) buildPath (l);
     }
 }

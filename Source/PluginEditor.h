@@ -63,7 +63,7 @@ private:
     void sync();
     void layoutLeaves();
     void layoutBar();
-    float branchLen (int gen) const { return 172.0f * std::pow (0.6f, (float) std::max (0, gen - 1)); }
+    float branchLen (int gen) const { return 172.0f * std::pow (0.65f, (float) std::max (0, gen - 1)); }
     float dotR (int gen) const { return gen <= 1 ? 7.5f : gen == 2 ? 6.0f : 5.0f; }
     juce::Point<float> posOf (int id) const;
     int  nodeAt (juce::Point<float>) const;
