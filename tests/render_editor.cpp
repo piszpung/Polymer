@@ -57,6 +57,9 @@ int main (int argc, char** argv)
     proc.growBranch (n[4].id, -2.4f, 0.6f);
     run (ed, proc, 2.0f);
     shot (ed, dir.getChildFile ("5_plant.png"));
+    for (int k = 0; k < 5; ++k) { const auto nn = proc.getNodes(); proc.select (nn.back().id, false); proc.mutate(); run (ed, proc, 0.4f); }
+    run (ed, proc, 3.0f);
+    shot (ed, dir.getChildFile ("7_zoomed_out.png"));
     ed.showDna (true);
     run (ed, proc, 0.8f);
     shot (ed, dir.getChildFile ("5b_dna.png"));

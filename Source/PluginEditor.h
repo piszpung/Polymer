@@ -55,15 +55,20 @@ private:
         std::vector<juce::Point<float>> pts;              // the irregular line from base to tip
         std::vector<Thorn> thorns;
         juce::Point<float> pathBase, pathTip;
+        float startDist = 0.0f, pathLen = 0.0f;          // ink distance from the seed to where it starts, and its own length
     };
     struct Anim { float age = 0, dur = 1; std::array<float, 9> cum {}; };   // how a branch grows: unsteady speed
 
     float growOf (const Anim&) const;
+    float zoom = 1.0f;                                    // the plant zooms out to stay in the window
+    juce::Point<float> toScreen (juce::Point<float> p) const;
+    juce::Point<float> toWorld (juce::Point<float> p) const;
+    static float inkWidth (float distFromSeed);
     void buildPath (Leaf&) const;
     void sync();
     void layoutLeaves();
     void layoutBar();
-    float branchLen (int gen) const { return 172.0f * std::pow (0.65f, (float) std::max (0, gen - 1)); }
+    float branchLen (int gen) const { return gen <= 1 ? 172.0f : 140.0f * std::pow (0.93f, (float) (gen - 2)); }   // later generations hardly shrink
     float dotR (int gen) const { return gen <= 1 ? 7.5f : gen == 2 ? 6.0f : 5.0f; }
     juce::Point<float> posOf (int id) const;
     int  nodeAt (juce::Point<float>) const;

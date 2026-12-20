@@ -126,6 +126,11 @@ float Main::growOf (const Anim& a) const
     return a.cum[(size_t) k] + (a.cum[(size_t) k + 1] - a.cum[(size_t) k]) * f;
 }
 
+juce::Point<float> Main::toScreen (juce::Point<float> p) const { return kC + (p - kC) * zoom; }
+juce::Point<float> Main::toWorld (juce::Point<float> p) const { return kC + (p - kC) / zoom; }
+// thick at the seed, thinner the farther the ink has gone (a side branch starts as thick as where it leaves)
+float Main::inkWidth (float d) { return 0.75f + 2.9f * std::exp (-d / 150.0f); }
+
 juce::Point<float> Main::posOf (int id) const
 {
     if (id <= 0) return kC;
@@ -172,7 +177,10 @@ void Main::layoutLeaves()
     for (auto& l : leaves)
     {
         l.base = posOf (l.parent);
-        l.tip = l.base + juce::Point<float> (std::cos (l.angle), std::sin (l.angle)) * ((l.gen <= 1 ? std::clamp (l.length, 0.32f, 1.0f) : 0.3f + 0.6f * std::clamp (l.length, 0.0f, 1.0f)) * branchLen (l.gen));
+        l.tip = l.base + juce::Point<float> (std::cos (l.angle), std::sin (l.angle)) * ((l.gen <= 1 ? std::clamp (l.length, 0.32f, 1.0f) : std::clamp (l.length, 0.25f, 1.0f)) * branchLen (l.gen));
+        l.startDist = 0.0f;
+        for (auto& q : leaves) if (q.id == l.parent) { l.startDist = q.startDist + q.pathLen; break; }
+        l.pathLen = l.base.getDistanceFrom (l.tip);
         if (l.pts.empty() || l.pathBase.getDistanceFrom (l.base) > 0.5f || l.pathTip.getDistanceFrom (l.tip) > 0.5f) buildPath (l);
     }
 }
@@ -217,6 +225,17 @@ void Main::advance (float dt)
         l.flash = std::max (0.0f, l.flash - dt * 1.5f);
     }
     layoutLeaves();
+    {   // zoom out (smoothly) so every sound stays inside the plant area
+        float target = 1.0f;
+        for (auto& l : leaves)
+        {
+            const auto o = l.tip - kC;
+            if (std::fabs (o.x) > 1.0f) target = std::min (target, 400.0f / std::fabs (o.x));
+            if (std::fabs (o.y) > 1.0f) target = std::min (target, (o.y < 0.0f ? 222.0f : 226.0f) / std::fabs (o.y));
+        }
+        target = std::max (0.3f, target);
+        zoom += (target - zoom) * std::min (1.0f, dt * 2.5f);
+    }
     if (proc.getTriggerCount() != lastTrigger)
     {
         lastTrigger = proc.getTriggerCount();
@@ -290,7 +309,7 @@ void Main::drawPlant (juce::Graphics& g)
     // faint orbits, the outer one dotted
     for (int k = 0; k < 3; ++k)
     {
-        const float r = branchLen (1) * (k == 0 ? 0.4f : k == 1 ? 0.74f : 1.06f);
+        const float r = branchLen (1) * (k == 0 ? 0.4f : k == 1 ? 0.74f : 1.06f) * zoom;
         juce::Path c; c.addEllipse (kC.x - r, kC.y - r, 2 * r, 2 * r);
         g.setColour (kRing);
         if (k < 2) g.strokePath (c, juce::PathStrokeType (1.0f));
@@ -306,13 +325,14 @@ void Main::drawPlant (juce::Graphics& g)
         const int full = std::min (n, (int) m);
         std::vector<juce::Point<float>> pt (l.pts.begin(), l.pts.begin() + full + 1);
         if (full < n) { const float f = m - (float) full; pt.push_back (l.pts[(size_t) full] + (l.pts[(size_t) full + 1] - l.pts[(size_t) full]) * f); }
-        const float w0 = (l.gen <= 1 ? 3.3f : l.gen == 2 ? 2.0f : 1.45f), w1 = (l.gen <= 1 ? 1.4f : 0.9f);
+        for (auto& q : pt) q = toScreen (q);
+        const float w0 = inkWidth (l.startDist);
         juce::Path body; std::vector<juce::Point<float>> left, right;
         for (size_t i = 0; i < pt.size(); ++i)
         {
             const auto a = pt[i > 0 ? i - 1 : 0], b = pt[std::min (pt.size() - 1, i + 1)];
             auto dir = b - a; const float dl = std::max (1.0e-3f, dir.getDistanceFromOrigin()); dir /= dl;
-            const float t = std::min (1.0f, (float) i / (float) n), w = (w0 + (w1 - w0) * t) * 0.5f;
+            const float t = std::min (1.0f, (float) i / (float) n), w = inkWidth (l.startDist + t * l.pathLen) * 0.5f;
             const juce::Point<float> nrm (-dir.y * w, dir.x * w);
             left.push_back (pt[i] + nrm); right.push_back (pt[i] - nrm);
         }
@@ -323,7 +343,7 @@ void Main::drawPlant (juce::Graphics& g)
         g.setColour (kGreen); g.fillPath (body);
         g.fillEllipse (pt[0].x - w0 * 0.5f, pt[0].y - w0 * 0.5f, w0, w0);
         g.setColour (kThorn);
-        for (auto& th : l.thorns) if ((float) th.i < m) g.drawLine ({ th.a, th.b }, l.gen <= 1 ? 1.1f : 0.9f);
+        for (auto& th : l.thorns) if ((float) th.i < m) { const auto a = toScreen (th.a); g.drawLine ({ a, a + (th.b - th.a) * (0.6f + 0.4f * zoom) }, l.gen <= 1 ? 1.1f : 0.9f); }
     }
 
     // sounds: ink circles on paper; the selected one red with a ring; a played one sends out a ripple
@@ -332,14 +352,15 @@ void Main::drawPlant (juce::Graphics& g)
         if (l.ready < 0.0f) continue;
         const bool sel = l.id == selectedId, hov = l.id == hoverNode;
         const float r = dotR (l.gen) * std::min (1.0f, 0.45f + l.ready / 0.18f);
-        dot (g, l.tip, r, sel ? kRed : kPaper, sel ? kRed : kInk, 1.4f);
-        if (sel) ring (g, l.tip, r + 5.0f, kRed, 0.9f);
-        else if (hov) ring (g, l.tip, r + 5.0f, kMuted, 0.9f);
-        if (l.flash > 0.01f) ring (g, l.tip, r + 4.0f + (1.0f - l.flash) * 20.0f, kRed.withAlpha (l.flash), 1.0f);
+        const auto tp = toScreen (l.tip);
+        dot (g, tp, r, sel ? kRed : kPaper, sel ? kRed : kInk, 1.4f);
+        if (sel) ring (g, tp, r + 5.0f, kRed, 0.9f);
+        else if (hov) ring (g, tp, r + 5.0f, kMuted, 0.9f);
+        if (l.flash > 0.01f) ring (g, tp, r + 4.0f + (1.0f - l.flash) * 20.0f, kRed.withAlpha (l.flash), 1.0f);
         if (hov && l.match >= 0.0f)
         {
             g.setColour (kMuted); g.setFont (font (10.0f).withExtraKerningFactor (0.1f));
-            g.drawText (juce::String (juce::roundToInt (l.match)) + "%", juce::Rectangle<float> (l.tip.x + r + 9.0f, l.tip.y - 7.0f, 60.0f, 14.0f), juce::Justification::centredLeft, false);
+            g.drawText (juce::String (juce::roundToInt (l.match)) + "%", juce::Rectangle<float> (tp.x + r + 9.0f, tp.y - 7.0f, 60.0f, 14.0f), juce::Justification::centredLeft, false);
         }
     }
 
@@ -362,9 +383,9 @@ void Main::drawPlant (juce::Graphics& g)
     // the branch being dragged out
     if (dragging && dragFrom >= 0)
     {
-        const auto a = posOf (dragFrom);
+        const auto a = toScreen (posOf (dragFrom));
         int gen = 1; for (auto& l : leaves) if (l.id == dragFrom) gen = l.gen + 1;
-        const float r = branchLen (gen) * dragLength;
+        const float r = branchLen (gen) * dragLength * zoom;
         const auto b = a + juce::Point<float> (std::cos (dragAngle), std::sin (dragAngle)) * r;
         juce::Path rg; rg.addEllipse (a.x - r, a.y - r, 2 * r, 2 * r);
         juce::Path dashed; const float dl[] = { 1.5f, 5.0f };
@@ -424,14 +445,6 @@ void Main::drawBar (juce::Graphics& g)
     const float vol = proc.apvts.getRawParameterValue ("volume")->load();
     slider (cVolume, "VOLUME", juce::String (vol, 1) + " dB", (vol + 24.0f) / 30.0f, kGreen);
 
-    {   // how many sounds the plant has (how many are ready while it grows)
-        int ready = 0; for (auto& l : leaves) if (l.ready >= 0.0f) ++ready;
-        const juce::String t = ! hasSource ? juce::String() : leaves.empty() ? juce::String ("SEED")
-                             : growing ? juce::String (ready) + " READY" : juce::String ((int) leaves.size()) + " SOUNDS";
-        const auto rr = ctlRect[(size_t) cReset];
-        g.setColour (kMuted); g.setFont (wordFont (false));
-        g.drawText (t, juce::Rectangle<float> (rr.getX() - 140.0f, rr.getY(), 116.0f, rr.getHeight()), juce::Justification::centredRight, false);
-    }
     word (cReset, "RESET");
     word (cDna, "DNA", dnaOpen);
 
@@ -487,7 +500,7 @@ int Main::nodeAt (juce::Point<float> p) const
     for (auto& l : leaves)
     {
         if (l.ready < 0.0f) continue;      // not grown yet: not playable yet
-        const float d = l.tip.getDistanceFrom (p);
+        const float d = toScreen (l.tip).getDistanceFrom (p);
         if (d < dotR (l.gen) + 8.0f && d < bd) { bd = d; best = l.id; }
     }
     if (best >= 0) return best;
@@ -567,7 +580,7 @@ void Main::mouseDrag (const juce::MouseEvent& e)
         dragging = true;
         const auto a = posOf (dragFrom);
         int gen = 1; for (auto& l : leaves) if (l.id == dragFrom) gen = l.gen + 1;
-        const auto d = p - a;
+        const auto d = toWorld (p) - a;
         const float na = std::atan2 (d.y, d.x), nl = std::clamp (d.getDistanceFromOrigin() / branchLen (gen), 0.05f, 1.0f);
         const bool moved = std::fabs (na - dragAngle) > 0.02f || std::fabs (nl - dragLength) > 0.015f;
         dragAngle = na; dragLength = nl;

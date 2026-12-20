@@ -25,7 +25,7 @@ class PolymerAudioProcessor : public juce::AudioProcessor
 public:
     static constexpr int kMaxNodes = 120;      // branches kept (the oldest leaves wither)
     static constexpr int kMutateMin = 4, kMutateMax = 6;   // branches a later MUTATE grows from the selected sound
-    static constexpr int kFirstMain = 6, kFirstTotal = 20; // the first MUTATE: 6 sounds like the sample + 14 variations of them
+    static constexpr int kFirstMain = 6, kFirstMin = 16, kFirstMax = 24;   // the first MUTATE: 6 sounds like the sample + their variations, 16..24 in all
 
     PolymerAudioProcessor();
     ~PolymerAudioProcessor() override;
@@ -123,6 +123,7 @@ private:
     void workerLoop (juce::Thread&);
     void runAlembic (juce::Thread&, int epochAtStart, int fromId);
     void growFirst (juce::Thread&, int epochAtStart);
+    static float soundDifference (const poly::Patch& parent, const poly::Patch& child);
     void refineSeedBase (juce::Thread&);
     poly::Patch branchPatchLocked (int parentId, float angle, float length) const;
     void setSource (poly::Audio&&, bool wasTrimmed, const juce::MemoryBlock* encoded = nullptr);

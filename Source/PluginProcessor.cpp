@@ -385,20 +385,37 @@ void PolymerAudioProcessor::keepOnly (int id)
     bump();
 }
 
+// what a branch's length shows: mostly how far the sound really moved, partly how far it was asked to go
+static float shownLength (float asked, float diff)
+{
+    const float wobble = 0.65f + 0.75f * juce::Random::getSystemRandom().nextFloat();   // a little chance, so no two look alike
+    return std::clamp ((0.3f * asked + 0.7f * (0.2f + 1.1f * diff)) * wobble, 0.22f, 1.0f);
+}
+
 int PolymerAudioProcessor::growBranch (int parentId, float angle, float length)
 {
+    poly::Patch child, parentPatch;
+    bool fromSeed;
+    {
+        const juce::ScopedLock sl (lock);
+        const Node* parent = findLocked (parentId);
+        if (parent == nullptr || source == nullptr) return -1;
+        child = branchPatchLocked (parentId, angle, length);
+        parentPatch = parent->patch;
+        fromSeed = parent->id == 0;
+    }
+    float shown = std::clamp (length, 0.05f, 1.0f);
+    if (! fromSeed) shown = shownLength (shown, soundDifference (parentPatch, child));   // the branch shows how far the sound really moved
     int id = -1;
-    poly::Patch child;
     {
         const juce::ScopedLock sl (lock);
         const Node* parent = findLocked (parentId);
         if (parent == nullptr || source == nullptr) return -1;
         previewActive = false;
         id = nextId++;
-        child = branchPatchLocked (parentId, angle, length);
         poly::calibrateLevel (child, refRms);
         Node nd; nd.id = id; nd.parent = parentId; nd.gen = parent->gen + 1; nd.patch = child;
-        nd.angle = angle; nd.length = std::clamp (length, 0.05f, 1.0f);
+        nd.angle = angle; nd.length = shown;
         nodes.push_back (nd);
         selected = id;
         pruneLocked();
@@ -686,6 +703,21 @@ void PolymerAudioProcessor::workerLoop (juce::Thread& t)
     }
 }
 
+// How different a sound is from the one it grew from, by ear (0 = the same .. 1 = nothing alike): the parent is rendered
+// and analysed like a sample, and the child is measured against it the way the Alembic measures against the sample.
+float PolymerAudioProcessor::soundDifference (const poly::Patch& parent, const poly::Patch& child)
+{
+    const double sr = poly::Target::kRate;
+    std::vector<float> L, R;
+    poly::renderPatch (parent, sr, 60, (int) (0.45 * sr), (int) (0.9 * sr), L, R, 11);
+    poly::Audio a; a.sr = sr; a.ch[0] = L; a.ch[1] = R;
+    const poly::Target t = poly::makeTarget (a);
+    if (! t.valid()) return 0.5f;
+    poly::Evaluator ev (t);
+    poly::Patch c = child;
+    return std::clamp (1.0f - poly::Evaluator::matchPercent (ev.distance (c)) / 100.0f, 0.0f, 1.0f);
+}
+
 bool PolymerAudioProcessor::plantIsEmpty() const
 {
     const juce::ScopedLock sl (lock);
@@ -723,9 +755,10 @@ void PolymerAudioProcessor::growFirst (juce::Thread& t, int ep)
       float a = rnd.nextFloat() * 6.2831853f; for (int i = 0; i < kMain; ++i) { a += gaps[i] / sum * 6.2831853f; dirs[(size_t) i] = a; } }
     for (auto& d : due) d = 0.12f + 0.8f * rnd.nextFloat();
     std::sort (due.begin(), due.end()); due[kMain - 1] = 1.0f;
+    const int total = kFirstMin + rnd.nextInt (kFirstMax - kFirstMin + 1);     // 16..24 sounds
     std::array<int, kMain> kids {}; kids.fill (1);
-    for (int k = kMain; k < kFirstTotal - kMain;)       // 1..4 variations each, so none of them is crowded
-        if (auto& c = kids[(size_t) rnd.nextInt (kMain)]; c < 4) { ++c; ++k; }
+    for (int k = kMain; k < total - kMain;)             // 1..6 variations each
+        if (auto& c = kids[(size_t) rnd.nextInt (kMain)]; c < 6) { ++c; ++k; }
     std::array<bool, poly::Search::kIslands> used {};
 
     // finished sounds wait in a queue and come out in bursts of uneven size and timing (1, then 3, then 6, then 2 ...)
@@ -759,7 +792,7 @@ void PolymerAudioProcessor::growFirst (juce::Thread& t, int ep)
                 ++published;
             }
             pruneLocked();
-            growProgress.store (std::min (0.99f, (float) published / (float) kFirstTotal));
+            growProgress.store (std::min (0.99f, (float) published / (float) total));
         }
         bump();
         burst = pickBurst();
@@ -785,11 +818,12 @@ void PolymerAudioProcessor::growFirst (juce::Thread& t, int ep)
             for (float step : { 0.08f, 0.03f }) search.polishOne (bi, step);
             Node nd; nd.gen = 1; nd.geno = true; nd.patch = search.island (bi).best;
             nd.match = poly::Evaluator::matchPercent (search.island (bi).d);
-            nd.angle = dirs[(size_t) frozen]; nd.length = 0.45f + 0.55f * rnd.nextFloat();
+            nd.angle = dirs[(size_t) frozen];
+            nd.length = std::clamp (0.5f * (0.5f + 0.5f * (1.0f - nd.match / 100.0f)) + 0.5f * (0.35f + 0.65f * rnd.nextFloat()), 0.38f, 1.0f);   // closer to the sample = a little shorter
             const int mainKey = enqueue (nd, -1);
             // its variations, fanned out with room between them (the angle is the direction of the change, as when you drag a branch out)
             const int nk = kids[(size_t) frozen];
-            const float gap = 0.55f + 0.2f * rnd.nextFloat();
+            const float gap = (nk > 4 ? 0.45f : 0.55f) + 0.2f * rnd.nextFloat();
             for (int c = 0; c < nk; ++c)
             {
                 const float ang = nd.angle + ((float) c - 0.5f * (float) (nk - 1)) * gap + (rnd.nextFloat() - 0.5f) * 0.2f;
@@ -802,7 +836,7 @@ void PolymerAudioProcessor::growFirst (juce::Thread& t, int ep)
                     if (d < bd) { bd = d; best = q; }
                 }
                 Node kid; kid.gen = 2; kid.patch = best; kid.match = poly::Evaluator::matchPercent (bd);
-                kid.angle = ang; kid.length = len;
+                kid.angle = ang; kid.length = shownLength (len, soundDifference (nd.patch, best));
                 enqueue (kid, mainKey);
             }
             ++frozen;
