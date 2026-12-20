@@ -479,6 +479,7 @@ public:
 
     // final touch: try every gene a step up and down, keep what helps (coordinate descent)
     void polish (float step) { forEachIsland ([this, step] (int i) { polishIsland (i, step); }); }
+    void polishOne (int i, float step) { polishIsland (i, step); }      // one island only (the plant's progressive growth)
 
     // test switches: the v8 synth (no osc 3 / vowel / noise envelope) and the weight of the timbre (MFCC) term
     bool v9Genes = true;

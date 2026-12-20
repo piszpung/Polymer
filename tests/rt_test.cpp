@@ -26,7 +26,7 @@ int main (int argc, char** argv)
         proc.setPlayConfigDetails (0, 2, 48000.0, 512);
         proc.prepareToPlay (48000.0, 512);
         if (! proc.loadSampleFile (juce::File (argv[1]))) return 3;
-        proc.startAlembic(); proc.waitUntilIdle (120000);
+        proc.pressMutate(); proc.waitUntilIdle (120000);
         auto orbs = proc.getNodes();
 
         long blocks = 0;

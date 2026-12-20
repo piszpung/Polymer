@@ -19,12 +19,12 @@ public:
     void drawCornerResizer (juce::Graphics&, int w, int h, bool over, bool dragging) override;
 };
 
-// "Orbit": a near-black field, the plant in thin white lines with square leaves, one lime accent,
-// every control a word in the bar at the bottom.
+// "Botanical": cream paper, the plant drawn in dark green ink with irregular, thorny branches,
+// every sound a small circle (red when selected), every control a small word in the bar at the bottom.
 class Main : public juce::Component
 {
 public:
-    enum Ctl { cNone = 0, cSampleBox, cGenopatch, cMutate, cMutAmount, cVolume, cGate, cReset, cDna, cScale, cGrab, kNumCtl };
+    enum Ctl { cNone = 0, cSampleBox, cMutate, cMutAmount, cVolume, cReset, cDna, cScale, cGrab, kNumCtl };
 
     explicit Main (PolymerAudioProcessor&);
     ~Main() override;
@@ -44,19 +44,27 @@ public:
     std::function<void (float)> onScale;     // the editor resizes the window
 
 private:
+    struct Thorn { int i; juce::Point<float> a, b; };
     struct Leaf
     {
         int id = 0, parent = 0, gen = 1;
         float angle = 0, length = 0.5f, heat = 0.5f, match = -1.0f;
         bool geno = false;
-        float shown = 0.0f, flash = 0.0f;
+        float grow = 0.0f, ready = -1.0f, flash = 0.0f;    // grow 0..1 along the branch; ready = seconds since it became playable
         juce::Point<float> tip, base;
+        std::vector<juce::Point<float>> pts;              // the irregular line from base to tip
+        std::vector<Thorn> thorns;
+        juce::Point<float> pathBase, pathTip;
     };
+    struct Anim { float age = 0, dur = 1; std::array<float, 9> cum {}; };   // how a branch grows: unsteady speed
 
+    float growOf (const Anim&) const;
+    void buildPath (Leaf&) const;
     void sync();
     void layoutLeaves();
     void layoutBar();
-    float branchLen (int gen) const { return 205.0f * std::pow (0.6f, (float) std::max (0, gen - 1)); }
+    float branchLen (int gen) const { return 172.0f * std::pow (0.6f, (float) std::max (0, gen - 1)); }
+    float dotR (int gen) const { return gen <= 1 ? 7.5f : gen == 2 ? 6.0f : 5.0f; }
     juce::Point<float> posOf (int id) const;
     int  nodeAt (juce::Point<float>) const;
     int  geneAt (juce::Point<float>) const;
@@ -73,7 +81,7 @@ private:
 
     PolymerAudioProcessor& proc;
     std::vector<Leaf> leaves;
-    std::map<int, float> shownLen;
+    std::map<int, Anim> anims;
     std::array<juce::Rectangle<float>, kNumCtl> ctlRect {};
     int lastPlantVersion = -1, lastSampleVersion = -1, selectedId = 0, hoverNode = -2, hoverGene = -1;
     Ctl hoverCtl = cNone, pressCtl = cNone;
@@ -103,7 +111,7 @@ public:
     explicit PolymerEditor (PolymerAudioProcessor&);
     ~PolymerEditor() override;
 
-    void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff111214)); }
+    void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xfff1ebdf)); }
     void resized() override;
 
     bool isInterestedInFileDrag (const juce::StringArray&) override;

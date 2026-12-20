@@ -88,3 +88,29 @@ Testy: `cmake -DPOLYMER_BUILD_TESTS=ON`, potem `proc_test sample.wav`, `rt_test 
 - Procent dopasowania liczy się teraz z barwą, więc liczby nie są wprost porównywalne z v8.
 - Projekty z v6-v8 otwierają się normalnie (nowe geny są wtedy wyłączone).
 - Folder tools/: generator danych (nn_dataset.cpp) i skrypt treningu (train_alembic_net.py) do przyszłego, większego treningu.
+
+## Zmiany (wersja 10): GLIDE, BEND, poprawka mutacji bez Alembica
+- **GLIDE** (pasek na dole): kliknięcie włącza/wyłącza, przeciągnięcie w lewo/prawo ustawia czas (5-1000 ms, dwuklik = 80 ms).
+  Gdy włączony, Polymer gra jedną nutą naraz; nuty zachodzące na siebie w piano rollu nie atakują od nowa, tylko płynnie
+  zjeżdżają/wjeżdżają na nową wysokość w ustawionym czasie (jak slide 808). Po puszczeniu górnej nuty dźwięk wraca do wciąż trzymanej.
+  Działa na liściach i na samym samplu (nasieniu).
+  Uwaga: natywnych "slide notes" z FL nie da się podłączyć do żadnej zewnętrznej wtyczki VST (FL ich nie wysyła), glide to zamiennik.
+- **BEND** (kliknij): zakres pitch bendu +-2 / 7 / 12 / 24 półtony; przy 12 lub 24 można rysować w FL automatykę zjazdów o oktawę i więcej.
+- **SCALE** przeniesione na górny pasek.
+- **Poprawka**: MUTATE i gałęzie ciągnięte od nasiona przed wciśnięciem ALEMBIC startowały od zwykłej piły (dlatego w drugiej kopii
+  wtyczki brzmiały jak warianty saw wave). Teraz po wczytaniu sampla Polymer w tle (ok. 1-2 s) przygotowuje przybliżone brzmienie sampla
+  (sieć + krótkie dopracowanie) i od niego startują takie gałęzie. Dopasowanie takich mutacji w testach: 808 19% -> 71%, werbel 4% -> 39%.
+  Kilka kopii Polymera w jednym projekcie działa niezależnie (sprawdzone: dwie kopie liczą Alembic jednocześnie, obie ok. 70-75%).
+- Test 808 (tests/test_808.cpp): czysta / ciepła / przesterowana 808 na G1: Alembic 88-95 %, wysokość w granicach 25 centów,
+  sub i "ostrość" jak w samplu, bez trzasków; mutacje: na nucie lub oktawie 16-20 z 20, wszystkie bez trzasków i bez ostrych wysokich.
+
+## Zmiany (wersja 11): jeden guzik MUTATE, wygląd "rysunek botaniczny"
+- Usunięte: ALEMBIC (osobny guzik), NOTE CUT, GLIDE, BEND. Sampel zawsze gra do końca; pitch bend działa w zakresie +-2 półtony.
+- **MUTATE** na pustej roślinie (po wczytaniu sampla i po RESET): przez ok. 12-15 s rośnie ok. 20 dźwięków:
+  6 podobnych do sampla (wyrastają z nasiona jeden po drugim) i 14 ich wariantów (wyrastają z nich chwilę później).
+  Każdy dźwięk pojawia się dopiero, gdy jest gotowy, i od razu można go kliknąć i grać; potem już się nie zmienia.
+  MUTATION % ustawia, jak daleko od sampla odchodzą warianty.
+- **MUTATE** na wyrośniętej roślinie: 4-6 nowych dźwięków z zaznaczonego.
+- Wygląd: kremowy papier, ciemnozielone nieregularne gałęzie z kolcami, rosnące w nierównym tempie; dźwięki to kółka
+  (zaznaczony czerwony), wokół nasiona czerwony pierścień postępu; małe słowa na dolnym pasku (pole klikania = sam napis).
+- Prawy klik na dźwięku: Play, Mutate from here, Keep only this branch, Delete this branch.

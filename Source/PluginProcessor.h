@@ -23,8 +23,9 @@ struct NodeView
 class PolymerAudioProcessor : public juce::AudioProcessor
 {
 public:
-    static constexpr int kMaxNodes = 48;      // branches kept (the oldest leaves wither)
-    static constexpr int kMutateCount = 6;    // branches the MUTATE button grows
+    static constexpr int kMaxNodes = 120;      // branches kept (the oldest leaves wither)
+    static constexpr int kMutateMin = 4, kMutateMax = 6;   // branches a later MUTATE grows from the selected sound
+    static constexpr int kFirstMain = 6, kFirstTotal = 20; // the first MUTATE: 6 sounds like the sample + 14 variations of them
 
     PolymerAudioProcessor();
     ~PolymerAudioProcessor() override;
@@ -59,6 +60,8 @@ public:
     float getGrowProgress() const { return growProgress.load(); }
     int  growBranch (int parentId, float angle, float length);   // Synplant-style: a new branch, returns its id (-1 = none)
     void mutate();                                     // a few branches around the selected one
+    void pressMutate();                                // the MUTATE button: an empty plant grows ~20 sounds like the sample, otherwise mutate()
+    bool plantIsEmpty() const;
     // live preview while a branch is dragged out: a held note follows the branch's angle and length
     void previewBranch (int parentId, float angle, float length);
     void endPreview();
@@ -94,6 +97,9 @@ public:
     // test hook: blocks until Alembic has finished
     bool waitUntilIdle (int timeoutMs) const;
     bool hasNetwork() const { return net.ready(); }
+    int voicesForTest() const { return synth.activeVoices() * 100 + sampler.activeVoices(); }
+    void setPatchForTest (int id, const poly::Patch& q) { const juce::ScopedLock sl (lock); if (Node* n = findLocked (id)) { n->patch = q; if (selected == id) applySelectionLocked(); } }
+    poly::Patch patchOf (int id) const { const juce::ScopedLock sl (lock); const Node* n = findLocked (id); return n ? n->patch : poly::Patch(); }   // tests
 
 private:
     struct Node
@@ -116,6 +122,8 @@ private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
     void workerLoop (juce::Thread&);
     void runAlembic (juce::Thread&, int epochAtStart, int fromId);
+    void growFirst (juce::Thread&, int epochAtStart);
+    void refineSeedBase (juce::Thread&);
     poly::Patch branchPatchLocked (int parentId, float angle, float length) const;
     void setSource (poly::Audio&&, bool wasTrimmed, const juce::MemoryBlock* encoded = nullptr);
     Node* findLocked (int id);
@@ -138,7 +146,8 @@ private:
     std::vector<float> sourcePeaks;
 
     Worker worker { *this };
-    std::atomic<bool> growRequest { false }, growing { false };
+    std::atomic<bool> growRequest { false }, growing { false }, seedRequest { false };
+    poly::Patch seedBase;                                      // guarded by lock: what branches from the seed start from
     int growFrom = 0;                                          // guarded by lock
     std::atomic<float> growProgress { 0.0f };
 
@@ -160,7 +169,6 @@ private:
     uint64_t auditionAge = 0;
     double hostRate = 44100.0;
     std::atomic<float>* pMutation = nullptr;
-    std::atomic<float>* pGate = nullptr;
     std::atomic<float>* pVolume = nullptr;
     juce::AudioFormatManager formats;
     poly::net::Mlp net;                                        // the Alembic's trained first guess (read-only after construction)

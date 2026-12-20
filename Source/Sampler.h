@@ -68,7 +68,18 @@ public:
         v->env = 0.0f;
         v->releasing = false;
         v->relStep = 0.0f;
+        v->cur = v->target = (float) note; v->glideStep = 0.0f;
         v->age = ++counter;
+    }
+
+    // legato: the newest held voice slides to `note` in `seconds` (constant time, like FL's slide notes)
+    void glideTo (int note, float seconds)
+    {
+        Voice* v = nullptr;
+        for (auto& c : voices) if (c.active && c.held && ! c.audition && ! c.releasing && (v == nullptr || c.age > v->age)) v = &c;
+        if (v == nullptr) return;
+        v->note = note; v->target = (float) note;
+        v->glideStep = std::fabs (v->target - v->cur) / (float) std::max (1.0, seconds * sr);
     }
 
     void noteOff (int note, bool cutOnNoteOff)
@@ -79,6 +90,12 @@ public:
                 v.held = false;
                 if (cutOnNoteOff) startRelease (v, 0.15f);
             }
+    }
+
+    // GLIDE mode, a new key with none held: the previous note gives way
+    void releaseHeld (bool cut)
+    {
+        for (auto& v : voices) if (v.active && ! v.audition) { v.held = false; startRelease (v, cut ? 0.02f : 0.06f); }
     }
 
     void stopAudition()
@@ -98,7 +115,7 @@ public:
             const Sound* s = v.snd;
             if (s->retired.load (std::memory_order_relaxed) && ! v.releasing) startRelease (v, 0.005f);
             const int len = s->audio.size();
-            const double ratio = s->audio.sr / sr * std::pow (2.0, (v.note - 60) / 12.0) * bendRatio;
+            double ratio = s->audio.sr / sr * std::pow (2.0, (v.cur - 60.0) / 12.0) * bendRatio;
             const float attackStep = 1.0f / (float) std::max (1.0, 0.0015 * sr);
             const std::vector<float>& xl = s->audio.ch[0];
             const std::vector<float>& xr = s->audio.ch[1];
@@ -111,6 +128,12 @@ public:
                 L[i] += detail::hermite (xl, v.pos) * g;
                 R[i] += detail::hermite (xr, v.pos) * g;
                 v.pos += ratio;
+                if (v.cur != v.target && (i & 15) == 15)   // gliding: move the pitch every 16 samples
+                {
+                    const float d = v.target - v.cur, st = v.glideStep * 16.0f;
+                    v.cur = std::fabs (d) <= st ? v.target : v.cur + (d > 0 ? st : -st);
+                    ratio = s->audio.sr / sr * std::pow (2.0, (v.cur - 60.0) / 12.0) * bendRatio;
+                }
             }
         }
     }
@@ -125,6 +148,7 @@ private:
         double pos = 0.0;
         int note = 60;
         float gain = 1.0f, env = 0.0f, relStep = 0.0f;
+        float cur = 60.0f, target = 60.0f, glideStep = 0.0f;   // pitch in semitones (glide)
         uint64_t age = 0;
     };
 

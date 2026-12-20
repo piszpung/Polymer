@@ -107,6 +107,7 @@ public:
         s1L = s2L = s1R = s2R = 0.0f; h1L = h2L = h1R = h2R = 0.0f; nz = 0.0f; rng = seed * 2654435761u + 1u;
         dc1 = dc2 = 0.0f; dcx1 = dcx2 = 0.0f;
         sbuf.fill (0.0f); sw = 0; sdamp = 0.0f;
+        cur = target = (float) midiNote; glideStep = 0.0f;
         setPatch (patch);
     }
 
@@ -123,7 +124,9 @@ public:
         fDecCoef = coefFor (map::seconds (g[gFiltDecay], 0.005f, 3.0f));
         pDecCoef = coefFor (map::seconds (g[gPitchDecay], 0.002f, 1.2f));
         fmDecCoef = coefFor (map::seconds (g[gFmDecay], 0.005f, 4.0f) * (g[gFmDecay] > 0.97f ? 100.0f : 1.0f));
-        baseHz = 440.0f * std::pow (2.0f, ((float) midiNote + p.root - 69.0f + map::detuneCents (g[gFine]) * 0.01f * 0.5f) / 12.0f);
+        fineSemis = map::detuneCents (g[gFine]) * 0.01f * 0.5f;
+        baseHz = 440.0f * std::pow (2.0f, (cur + p.root - 69.0f + fineSemis) / 12.0f);
+        (void) midiNote;
         ratio2 = map::osc2Ratio (g[gOsc2Ratio]);
         det2 = std::pow (2.0f, map::detuneCents (g[gOsc2Detune]) / 1200.0f);
         spread = std::pow (2.0f, (g[gWidth] * 18.0f) / 1200.0f);
@@ -165,6 +168,12 @@ public:
     }
 
     void release() { held = false; if (stage < 3) stage = 3; }
+    // legato: slide to `midiNote` in `seconds` (constant time); the envelopes keep going
+    void glideTo (int midiNote, float seconds)
+    {
+        note = midiNote; target = (float) midiNote;
+        glideStep = std::fabs (target - cur) / std::max (1.0f, seconds * sr);
+    }
     void kill (float seconds) { held = false; stage = 3; relCoef = coefFor (seconds); }
 
     // adds n samples into L / R
@@ -178,6 +187,12 @@ public:
             // control rate every 16 samples
             if ((ctl++ & 15) == 0)
             {
+                if (cur != target)
+                {
+                    const float d = target - cur, st = glideStep * 16.0f;
+                    cur = std::fabs (d) <= st ? target : cur + (d > 0 ? st : -st);
+                    baseHz = 440.0f * std::pow (2.0f, (cur + p.root - 69.0f + fineSemis) / 12.0f);
+                }
                 const float lfo = fastSin (lfoPh);
                 freqMod = std::pow (2.0f, (pSemis * penv + lfo * lfoD * 0.6f) / 12.0f) * bendR;
                 float fc = cutBase * std::pow (2.0f, fEnvOct * fenv + lfo * lfoD * 2.0f);
@@ -307,6 +322,8 @@ private:
     float sdamp = 0.0f, strFb = 0.99f, exc = 1.0f, excCoef = 0.99f, strMix = 0.0f, strDecay = 1.0f, strDampG = 0.5f, hpG = 0.01f;
     float h1L = 0, h2L = 0, h1R = 0, h2R = 0;
 
+    float cur = 60.0f, target = 60.0f, glideStep = 0.0f, fineSemis = 0.0f;
+
     Patch p;
     float sr = 44100.0f, vel = 1.0f;
     float ph1 = 0, ph2 = 0, ph2b = 0, phs = 0, lfoPh = 0;
@@ -368,6 +385,13 @@ public:
     void retuneVoice (int i, uint64_t age, const Patch& p) { if (i >= 0 && i < kVoices && voices[(size_t) i].active && voices[(size_t) i].age == age) voices[(size_t) i].setPatch (p); }
     uint64_t ageOf (int i) const { return i >= 0 && i < kVoices ? voices[(size_t) i].age : 0; }
     void noteOff (int note) { for (auto& v : voices) if (v.active && v.held && v.note == note) v.release(); }
+    // legato: the newest held voice slides to `note`
+    void glideTo (int note, float seconds)
+    {
+        Voice* v = nullptr;
+        for (auto& c : voices) if (c.active && c.held && (v == nullptr || c.age > v->age)) v = &c;
+        if (v) v->glideTo (note, seconds);
+    }
     void releaseAll() { for (auto& v : voices) if (v.active) v.release(); }
     void fadeAll() { for (auto& v : voices) if (v.active) v.kill (0.02f); }
     void setPitchBend (float semis) { bend = semis; }

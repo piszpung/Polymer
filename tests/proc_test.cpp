@@ -36,6 +36,13 @@ static double play (PolymerAudioProcessor& p, int blocks, int note, int offAfter
     return e;
 }
 
+// lets an audition (the plugin plays a new sound by itself) ring out before measuring
+static void settle (PolymerAudioProcessor& p)
+{
+    juce::AudioBuffer<float> b (2, 512);
+    for (int k = 0; k < 450; ++k) { juce::MidiBuffer m; b.clear(); p.processBlock (b, m); }
+}
+
 int main (int argc, char** argv)
 {
     if (argc < 2) return 2;
@@ -59,22 +66,47 @@ int main (int argc, char** argv)
 
     // ---- Genopatch ----
     const auto t0 = juce::Time::getMillisecondCounterHiRes();
-    check ("Alembic accepted", proc.startAlembic());
-    check ("second Alembic while growing is refused", ! proc.startAlembic());
-    juce::Thread::sleep (2500);
+    check ("the plant is empty: MUTATE will grow it", proc.plantIsEmpty());
+    proc.pressMutate();
+    check ("the first MUTATE grows the plant", proc.isGrowing());
+    check ("a second start while growing is refused", ! proc.startAlembic());
+    juce::Thread::sleep (6000);
     const auto mid = proc.getNodes();
-    check ("branches appear while it grows", proc.isGrowing() && mid.size() == 6 && proc.getGrowProgress() > 0.0f && proc.getGrowProgress() < 1.0f,
-           std::to_string (mid.size()) + " branches, progress " + std::to_string (proc.getGrowProgress()));
+    check ("sounds appear one by one while it grows", proc.isGrowing() && mid.size() > 0 && mid.size() < 20 && proc.getGrowProgress() > 0.0f && proc.getGrowProgress() < 1.0f,
+           std::to_string (mid.size()) + " sounds, progress " + std::to_string (proc.getGrowProgress()));
+    if (! mid.empty())
+    {   // a ready sound can be played while the rest grows, and it never changes afterwards
+        const auto early = proc.patchOf (mid[0].id);
+        float pk; const double e = (proc.select (mid[0].id, false), play (proc, 40, 60, 20, fin, &pk));
+        check ("a ready sound plays while the plant still grows", e > 1e-4 && pk <= 1.0f);
+        proc.waitUntilIdle (120000);
+        const auto late = proc.patchOf (mid[0].id);
+        float dd = 0; for (int i = 0; i < poly::kGenes; ++i) dd += std::fabs (early.g[(size_t) i] - late.g[(size_t) i]);
+        check ("a ready sound stays the same", dd < 1e-6f && proc.getSelected() == mid[0].id, "change " + std::to_string (dd));
+        proc.select (0, false);
+        proc.resetPlant();
+        check ("after RESET the plant is empty again", proc.plantIsEmpty());
+        proc.pressMutate();
+        check ("after RESET, MUTATE grows the plant again", proc.isGrowing());
+    }
     check ("Alembic finishes", proc.waitUntilIdle (120000));
     const double secs = (juce::Time::getMillisecondCounterHiRes() - t0) / 1000.0;
     auto nodes = proc.getNodes();
     bool allSeed = true; float bestMatch = 0, worstMatch = 100;
-    for (auto& n : nodes) { allSeed &= n.parent == 0 && n.genopatch && n.generation == 1; bestMatch = std::max (bestMatch, n.match); worstMatch = std::min (worstMatch, n.match); }
-    check ("6 Alembic branches from the seed", nodes.size() == 6 && allSeed, std::to_string (nodes.size()));
+    int mains = 0, vars = 0; float varBest = 0;
+    for (auto& n : nodes)
+    {
+        if (n.generation == 1) { ++mains; allSeed &= n.parent == 0 && n.genopatch; bestMatch = std::max (bestMatch, n.match); worstMatch = std::min (worstMatch, n.match); }
+        else { ++vars; bool okp = false; for (auto& q : nodes) okp |= q.id == n.parent && q.generation == 1; allSeed &= okp && n.generation == 2; varBest = std::max (varBest, n.match); }
+    }
+    check ("the first MUTATE grows 20 sounds: 6 like the sample + 14 variations of them", mains == 6 && vars == 14 && allSeed,
+           std::to_string (mains) + " + " + std::to_string (vars));
+    check ("the variations still resemble the sample", varBest > 25.0f, "best variation " + std::to_string (varBest) + " %");
     check ("they resemble the sample", bestMatch > 35.0f, "best " + std::to_string (bestMatch) + " %, worst " + std::to_string (worstMatch) + " %, " + std::to_string (secs) + " s");
     {
         int sel = proc.getSelected(); float selMatch = -1;
         for (auto& n : nodes) if (n.id == sel) selMatch = n.match;
+        nodes.erase (std::remove_if (nodes.begin(), nodes.end(), [] (const NodeView& n) { return n.generation != 1; }), nodes.end());
         check ("the best match is selected at the end", sel > 0 && std::fabs (selMatch - bestMatch) < 0.01f);
     }
     {
@@ -96,6 +128,7 @@ int main (int argc, char** argv)
             for (int k = 0; k < 200; ++k) { juce::MidiBuffer m; b2.clear(); proc.processBlock (b2, m); }
             return poly::detail::detectF0 (a);
         };
+        settle (proc);
         const float f60 = f0Of (60), f72 = f0Of (72);
         check ("one octave up plays an octave higher", f60 > 0.0f && std::fabs (f72 / f60 - 2.0f) < 0.12f, std::to_string (f60) + " Hz -> " + std::to_string (f72) + " Hz");
     }
@@ -129,7 +162,12 @@ int main (int argc, char** argv)
         proc.select (a, false);
         proc.mutate();
         int kids = 0; for (auto& n : proc.getNodes()) kids += n.parent == a ? 1 : 0;
-        check ("MUTATE grows 6 branches from the selected one", kids == PolymerAudioProcessor::kMutateCount && proc.getNodes().size() == before + 6);
+        const int added = (int) (proc.getNodes().size() - before);
+        check ("a later MUTATE grows 4-6 branches from the selected one", kids >= PolymerAudioProcessor::kMutateMin && kids <= PolymerAudioProcessor::kMutateMax && added == kids,
+               std::to_string (kids));
+        proc.pressMutate();
+        int kids2 = 0; for (auto& n : proc.getNodes()) kids2 += n.parent == proc.getSelected() ? 1 : 0;
+        check ("the MUTATE button on a grown plant mutates (no new plant)", ! proc.isGrowing() && ! proc.plantIsEmpty());
     }
     {   // live preview while dragging: the held note follows the branch, nothing is added until release
         const size_t before = proc.getNodes().size();

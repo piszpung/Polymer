@@ -17,50 +17,56 @@ namespace
 {
 constexpr float kTau = 6.2831853f;
 
-// palette
-const juce::Colour kBg (0xff111214), kInk (0xfff2f2f2), kDim (0xff7c7f86), kAcc (0xff9dff5c);
-inline juce::Colour faint (float a) { return juce::Colours::white.withAlpha (a); }
+// palette: a botanical drawing
+const juce::Colour kPaper (0xfff1ebdf), kRing (0xffe3dac8), kGreen (0xff2f4a32), kThorn (0xff557052),
+                   kInk (0xff1c1a17), kRed (0xffc8392b), kMuted (0xff8a8172), kWord (0xff6f675a),
+                   kValue (0xff2a2620), kLine (0xffddd3c0), kTrack (0xffcfc4ae), kPaperHi (0xfff7f2e8);
 
 // layout (design pixels)
 const juce::Point<float> kC { 450.0f, 300.0f };                    // the seed
-constexpr float kTopH = 52.0f, kBarY = 552.0f;
+constexpr float kTopH = 52.0f, kBarY = 556.0f, kTrackW = 44.0f;
 const juce::Rectangle<float> kPlantArea { 0.0f, kTopH, (float) kW, kBarY - kTopH };
-const juce::Rectangle<float> kDna { 24.0f, 470.0f, 852.0f, 72.0f };
+const juce::Rectangle<float> kDna { 24.0f, 474.0f, 852.0f, 72.0f };
 
-
-void drawWord (juce::Graphics& g, const juce::String& t, juce::Rectangle<float> r, juce::Colour c, bool bold = true, float size = 11.0f)
+juce::Font wordFont (bool bold, float size = 11.0f) { return font (size, bold).withExtraKerningFactor (0.16f); }
+void drawWord (juce::Graphics& g, const juce::String& t, juce::Rectangle<float> r, juce::Colour c, bool bold = false, float size = 11.0f)
 {
-    g.setColour (c); g.setFont (font (size, bold).withExtraKerningFactor (0.14f));
+    g.setColour (c); g.setFont (wordFont (bold, size));
     g.drawText (t, r, juce::Justification::centredLeft, false);
 }
-float wordWidth (const juce::String& t, bool bold = true, float size = 11.0f)
+float wordWidth (const juce::String& t, bool bold = false, float size = 11.0f)
 {
-    return juce::GlyphArrangement::getStringWidth (font (size, bold).withExtraKerningFactor (0.14f), t);
+    return juce::GlyphArrangement::getStringWidth (wordFont (bold, size), t);
 }
 
-void square (juce::Graphics& g, juce::Point<float> c, float s, juce::Colour col, bool filled = true, float stroke = 1.0f)
+void dot (juce::Graphics& g, juce::Point<float> c, float r, juce::Colour fill, juce::Colour stroke, float sw = 1.4f)
 {
-    const auto r = juce::Rectangle<float> (s, s).withCentre (c);
-    g.setColour (col);
-    if (filled) g.fillRect (r); else g.drawRect (r, stroke);
+    g.setColour (fill); g.fillEllipse (c.x - r, c.y - r, 2 * r, 2 * r);
+    g.setColour (stroke); g.drawEllipse (c.x - r, c.y - r, 2 * r, 2 * r, sw);
+}
+void ring (juce::Graphics& g, juce::Point<float> c, float r, juce::Colour col, float sw = 1.0f)
+{
+    g.setColour (col); g.drawEllipse (c.x - r, c.y - r, 2 * r, 2 * r, sw);
 }
 
 uint32_t hashId (int id) { uint32_t x = (uint32_t) id * 2654435761u; x ^= x >> 15; x *= 2246822519u; x ^= x >> 13; return x; }
+struct Rnd { uint32_t s; float next() { s = s * 1664525u + 1013904223u; return (float) (s >> 8) / 16777216.0f; } };
+float angDiff (float a, float b) { float d = a - b; while (d > 3.14159265f) d -= kTau; while (d < -3.14159265f) d += kTau; return d; }
 } // namespace
 
 Look::Look()
 {
-    setColour (juce::PopupMenu::backgroundColourId, juce::Colour (0xff1a1b1e));
+    setColour (juce::PopupMenu::backgroundColourId, kPaperHi);
     setColour (juce::PopupMenu::textColourId, kInk);
-    setColour (juce::PopupMenu::highlightedBackgroundColourId, juce::Colour (0xff2a2c30));
-    setColour (juce::PopupMenu::highlightedTextColourId, kAcc);
-    setColour (juce::PopupMenu::headerTextColourId, kDim);
+    setColour (juce::PopupMenu::highlightedBackgroundColourId, juce::Colour (0xffe8dfcd));
+    setColour (juce::PopupMenu::highlightedTextColourId, kRed);
+    setColour (juce::PopupMenu::headerTextColourId, kMuted);
 }
 
 void Look::drawCornerResizer (juce::Graphics& g, int w, int h, bool over, bool dragging)
 {
     const float s = (float) std::min (w, h);
-    g.setColour ((over || dragging) ? kInk : kDim.withAlpha (0.6f));
+    g.setColour ((over || dragging) ? kInk : kMuted.withAlpha (0.6f));
     for (int i = 1; i <= 2; ++i) { const float k = s * 0.36f * (float) i; g.drawLine ((float) w - k, (float) h - 3.0f, (float) w - 3.0f, (float) h - k, 1.0f); }
 }
 
@@ -70,12 +76,13 @@ Main::~Main() = default;
 
 void Main::sync()
 {
+    const bool firstSync = lastPlantVersion < 0;
     if (proc.getSampleVersion() != lastSampleVersion)
     {
         lastSampleVersion = proc.getSampleVersion();
         peaks = proc.getPeaks();
         hasSource = proc.hasSource();
-        shownLen.clear();
+        anims.clear();
     }
     const int pv = proc.getPlantVersion();
     if (pv == lastPlantVersion) return;
@@ -83,20 +90,40 @@ void Main::sync()
     const auto nv = proc.getNodes();
     selectedId = proc.getSelected();
     genes = proc.getElements (selectedId);
-    leaves.clear();
+    std::vector<Leaf> old; old.swap (leaves);
+    int fresh = 0;
     for (auto& n : nv)
     {
         Leaf l; l.id = n.id; l.parent = n.parent; l.gen = n.generation; l.angle = n.angle; l.length = n.length;
         l.heat = n.heat; l.match = n.match; l.geno = n.genopatch;
-        auto it = shownLen.find (n.id);
-        l.shown = it != shownLen.end() ? it->second : 0.0f;
-        leaves.push_back (l);
+        for (auto& o : old) if (o.id == n.id) { l.pts = std::move (o.pts); l.thorns = std::move (o.thorns); l.pathBase = o.pathBase; l.pathTip = o.pathTip; l.flash = o.flash; l.ready = o.ready; l.grow = o.grow; break; }
+        if (anims.find (n.id) == anims.end())
+        {   // a new branch: its own unsteady growth (sometimes slow, then it speeds up)
+            Anim a; Rnd r { hashId (n.id) ^ 0x9e3779b9u };
+            a.dur = n.generation <= 1 ? 0.9f + 0.8f * r.next() : 0.55f + 0.5f * r.next();
+            a.cum[0] = 0.0f;
+            for (int k = 1; k < 9; ++k) { const float v = r.next() < 0.18f ? 0.12f + 0.15f * r.next() : 0.35f + 1.3f * r.next(); a.cum[(size_t) k] = a.cum[(size_t) k - 1] + v; }
+            for (auto& c : a.cum) c /= a.cum[8];
+            a.age = firstSync ? 1000.0f : -0.13f * (float) fresh++;   // branches that come together start one after another
+            anims[n.id] = a;
+            if (firstSync) { l.grow = 1.0f; l.ready = 10.0f; }
+        }
+        leaves.push_back (std::move (l));
     }
-    for (auto it = shownLen.begin(); it != shownLen.end();)
+    for (auto it = anims.begin(); it != anims.end();)
     {
         bool found = false; for (auto& l : leaves) if (l.id == it->first) { found = true; break; }
-        it = found ? std::next (it) : shownLen.erase (it);
+        it = found ? std::next (it) : anims.erase (it);
     }
+}
+
+float Main::growOf (const Anim& a) const
+{
+    const float u = a.age / a.dur;
+    if (u <= 0.0f) return 0.0f;
+    if (u >= 1.0f) return 1.0f;
+    const float x = u * 8.0f; const int k = (int) x; const float f = x - (float) k;
+    return a.cum[(size_t) k] + (a.cum[(size_t) k + 1] - a.cum[(size_t) k]) * f;
 }
 
 juce::Point<float> Main::posOf (int id) const
@@ -106,37 +133,70 @@ juce::Point<float> Main::posOf (int id) const
     return kC;
 }
 
+// an irregular line: a wandering walk that bends now and then, sometimes sharply, pulled toward its end; small thorns
+void Main::buildPath (Leaf& l) const
+{
+    l.pathBase = l.base; l.pathTip = l.tip;
+    l.pts.clear(); l.thorns.clear();
+    Rnd r { hashId (l.id) };
+    const auto d = l.tip - l.base;
+    const float L = d.getDistanceFromOrigin();
+    if (L < 1.0f) { l.pts = { l.base, l.tip }; return; }
+    const int n = std::max (6, juce::roundToInt (L / (7.0f + 7.0f * r.next())));
+    float h = std::atan2 (d.y, d.x) + (r.next() - 0.5f) * 0.9f;
+    juce::Point<float> p = l.base;
+    l.pts.push_back (p);
+    for (int i = 1; i <= n; ++i)
+    {
+        const float seg = L / (float) n * (0.55f + 0.9f * r.next());
+        h += (r.next() - 0.5f) * 0.55f + (r.next() < 0.14f ? (r.next() - 0.5f) * 1.3f : 0.0f);
+        const auto to = l.tip - p;
+        h += angDiff (std::atan2 (to.y, to.x), h) * (0.18f + 0.3f * r.next());
+        p += juce::Point<float> (std::cos (h), std::sin (h)) * seg;
+        l.pts.push_back (p);
+    }
+    const auto err = l.tip - p;
+    for (size_t i = 0; i < l.pts.size(); ++i) { const float t = (float) i / (float) n, e = t * t * (3.0f - 2.0f * t); l.pts[i] += err * e; }
+    for (int i = 2; i < (int) l.pts.size() - 1; ++i)
+        if (r.next() < 0.2f)
+        {
+            const auto dd = l.pts[(size_t) i + 1] - l.pts[(size_t) i - 1];
+            const float a = std::atan2 (dd.y, dd.x) + (r.next() < 0.5f ? 1.0f : -1.0f) * (0.45f + 0.6f * r.next());
+            const float len = (3.5f + 5.0f * r.next()) * (l.gen <= 1 ? 1.0f : 0.8f);
+            l.thorns.push_back ({ i, l.pts[(size_t) i], l.pts[(size_t) i] + juce::Point<float> (std::cos (a), std::sin (a)) * len });
+        }
+}
+
 void Main::layoutLeaves()
 {
     for (auto& l : leaves)
     {
         l.base = posOf (l.parent);
-        l.tip = l.base + juce::Point<float> (std::cos (l.angle), std::sin (l.angle)) * (l.shown * branchLen (l.gen));
+        l.tip = l.base + juce::Point<float> (std::cos (l.angle), std::sin (l.angle)) * (std::clamp (l.length, 0.32f, 1.0f) * branchLen (l.gen));
+        if (l.pts.empty() || l.pathBase.getDistanceFrom (l.base) > 0.5f || l.pathTip.getDistanceFrom (l.tip) > 0.5f) buildPath (l);
     }
 }
 
-// the words of the bottom bar, left to right (GRAB SAMPLE on the right)
+// the bottom bar: MUTATE, MUTATION, VOLUME on the left; RESET, DNA, GRAB SAMPLE on the right
 void Main::layoutBar()
 {
-    const float y = kBarY + 12.0f, h = 24.0f;
+    const float y = kBarY + 11.0f, h = 22.0f;
     float x = 24.0f;
-    auto place = [&] (Ctl c, const juce::String& longest)
+    ctlRect[(size_t) cMutate] = { x, y, wordWidth ("MUTATE 100%", true), h }; x += ctlRect[(size_t) cMutate].getWidth() + 18.0f;
+    auto slider = [&] (Ctl c, const char* name, const char* longest)
     {
-        const float w = wordWidth (longest);
-        ctlRect[(size_t) c] = { x, y, w, h };
-        x += w + 26.0f;
+        const float w = wordWidth (name) + 8.0f + kTrackW + 8.0f + wordWidth (longest);
+        ctlRect[(size_t) c] = { x, y, w, h }; x += w + 26.0f;
     };
-    place (cGenopatch, "DISTILLING 100%");
-    place (cMutate, "MUTATE");
-    place (cMutAmount, "MUTATION 100%");
-    place (cVolume, "VOLUME -24.0 dB");
-    place (cGate, "NOTE CUT");
-    place (cReset, "RESET");
-    place (cDna, "DNA");
-    place (cScale, "SCALE 200%");
-    const float gw = wordWidth ("GRAB SAMPLE");
-    ctlRect[(size_t) cGrab] = { (float) kW - 24.0f - gw, y, gw, h };
+    slider (cMutAmount, "MUTATION", "100%");
+    slider (cVolume, "VOLUME", "-24.0 dB");
+    float r = (float) kW - 24.0f;
+    auto right = [&] (Ctl c, const char* t, float gapAfter) { const float w = wordWidth (t); r -= w; ctlRect[(size_t) c] = { r, y, w, h }; r -= gapAfter; };
+    right (cGrab, "GRAB SAMPLE", 56.0f);      // room for the output meter
+    right (cDna, "DNA", 20.0f);
+    right (cReset, "RESET", 20.0f);
     ctlRect[(size_t) cSampleBox] = { (float) kW - 24.0f - 300.0f, 14.0f, 300.0f, 26.0f };
+    ctlRect[(size_t) cScale] = { 150.0f, 15.0f, wordWidth ("SCALE 200%"), 24.0f };      // in the top bar
 }
 
 void Main::advance (float dt)
@@ -145,11 +205,16 @@ void Main::advance (float dt)
     sync();
     growing = proc.isGrowing();
     progress = proc.getGrowProgress();
+    // a branch grows only once the one it comes from is ready
     for (auto& l : leaves)
     {
-        l.shown += (l.length - l.shown) * std::min (1.0f, dt * (growing ? 2.5f : 6.0f));
-        shownLen[l.id] = l.shown;
-        l.flash = std::max (0.0f, l.flash - dt * 1.8f);
+        auto& a = anims[l.id];
+        bool parentReady = l.parent <= 0;
+        if (! parentReady) for (auto& q : leaves) if (q.id == l.parent) { parentReady = q.grow >= 1.0f; break; }
+        if (parentReady) a.age += dt;
+        l.grow = growOf (a);
+        if (l.grow >= 1.0f) l.ready = l.ready < 0.0f ? 0.0f : l.ready + dt;
+        l.flash = std::max (0.0f, l.flash - dt * 1.5f);
     }
     layoutLeaves();
     if (proc.getTriggerCount() != lastTrigger)
@@ -159,7 +224,7 @@ void Main::advance (float dt)
         if (id == 0) seedFlash = 1.0f;
         for (auto& l : leaves) if (l.id == id) l.flash = 1.0f;
     }
-    seedFlash = std::max (0.0f, seedFlash - dt * 1.8f);
+    seedFlash = std::max (0.0f, seedFlash - dt * 1.5f);
     errorTimer = std::max (0.0f, errorTimer - dt);
     dnaAnim += ((dnaOpen ? 1.0f : 0.0f) - dnaAnim) * std::min (1.0f, dt * 12.0f);
     level += (std::min (1.0f, proc.takeOutputPeak()) - level) * 0.3f;
@@ -169,7 +234,7 @@ void Main::advance (float dt)
 //==============================================================================
 void Main::paint (juce::Graphics& g)
 {
-    g.fillAll (kBg);
+    g.fillAll (kPaper);
     drawPlant (g);
     drawTop (g);
     if (dnaAnim > 0.01f) drawDna (g);
@@ -178,15 +243,17 @@ void Main::paint (juce::Graphics& g)
 
 void Main::drawTop (juce::Graphics& g)
 {
-    g.setColour (kInk); g.setFont (font (15.0f, true).withExtraKerningFactor (0.32f));
+    g.setColour (kInk); g.setFont (font (12.5f, true).withExtraKerningFactor (0.34f));
     g.drawText ("POLYMER", juce::Rectangle<float> (24.0f, 14.0f, 200.0f, 26.0f), juce::Justification::centredLeft, false);
-    g.setColour (kDim); g.setFont (font (10.0f, true).withExtraKerningFactor (0.24f));
-    g.drawText ("ALEMBIC SAMPLER", juce::Rectangle<float> (140.0f, 14.0f, 200.0f, 26.0f), juce::Justification::centredLeft, false);
+    {
+        const int pct = juce::roundToInt ((float) getTopLevelComponent()->getWidth() / (float) kW * 100.0f);
+        drawWord (g, "SCALE " + juce::String (pct) + "%", ctlRect[(size_t) cScale], hoverCtl == cScale ? kInk : kMuted);
+    }
 
     // the sample: file name and a hairline waveform, top right (click = browse, drop anywhere)
     const auto box = ctlRect[(size_t) cSampleBox];
     const bool hot = dragHover || hoverCtl == cSampleBox;
-    const auto wave = juce::Rectangle<float> (box.getRight() - 110.0f, box.getY() + 4.0f, 110.0f, box.getHeight() - 8.0f);
+    const auto wave = juce::Rectangle<float> (box.getRight() - 96.0f, box.getY() + 5.0f, 96.0f, box.getHeight() - 10.0f);
     if (hasSource && ! peaks.empty())
     {
         juce::Path p;
@@ -196,13 +263,13 @@ void Main::drawTop (juce::Graphics& g)
             const float x = wave.getX() + wave.getWidth() * (float) i / (float) (peaks.size() - 1), h = std::max (0.5f, std::min (1.0f, peaks[i]) * hh);
             p.addRectangle (x, mid - h, 0.8f, 2.0f * h);
         }
-        g.setColour ((seedFlash > 0.05f ? kInk.interpolatedWith (kAcc, seedFlash) : kInk).withAlpha (hot ? 1.0f : 0.75f)); g.fillPath (p);
-        g.setColour (hot ? kInk : kDim); g.setFont (font (11.0f));
+        g.setColour ((seedFlash > 0.05f ? kGreen.interpolatedWith (kRed, seedFlash) : kGreen).withAlpha (hot ? 1.0f : 0.8f)); g.fillPath (p);
+        g.setColour (hot ? kInk : kMuted); g.setFont (font (11.5f));
         g.drawText (fileName.isNotEmpty() ? fileName : juce::String ("sample"), box.withTrimmedRight (wave.getWidth() + 12.0f), juce::Justification::centredRight, true);
     }
     else
     {
-        g.setColour (hot ? kAcc : kDim); g.setFont (font (11.0f, true).withExtraKerningFactor (0.14f));
+        g.setColour (hot ? kRed : kMuted); g.setFont (wordFont (false));
         g.drawText (errorTimer > 0.0f ? "DROP A SAMPLE FIRST" : "DROP A SAMPLE, OR CLICK TO BROWSE", box, juce::Justification::centredRight, false);
     }
 
@@ -210,14 +277,9 @@ void Main::drawTop (juce::Graphics& g)
     juce::String info;
     if (selectedId == 0) info = hasSource ? "SEED  /  ORIGINAL SAMPLE" : "";
     else for (auto& l : leaves) if (l.id == selectedId)
-        info = juce::String (l.geno ? "ALEMBIC  /  " : "BRANCH  /  ") + "GEN " + juce::String (l.gen)
-               + (l.match >= 0.0f ? "  /  MATCH " + juce::String (juce::roundToInt (l.match)) + "%" : juce::String());
-    g.setColour (kDim); g.setFont (font (10.0f, true).withExtraKerningFactor (0.2f));
-    g.drawText (info, juce::Rectangle<float> (0.0f, kTopH + 6.0f, (float) kW, 14.0f), juce::Justification::centred, false);
-
-    // hairline under the top bar; while distilling it fills with the progress
-    g.setColour (faint (0.08f)); g.fillRect (24.0f, kTopH - 1.0f, (float) kW - 48.0f, 1.0f);
-    if (growing) { g.setColour (kAcc); g.fillRect (24.0f, kTopH - 1.0f, ((float) kW - 48.0f) * progress, 1.0f); }
+        info = "SOUND  /  GEN " + juce::String (l.gen) + (l.match >= 0.0f ? "  /  MATCH " + juce::String (juce::roundToInt (l.match)) + "%" : juce::String());
+    g.setColour (kMuted); g.setFont (font (10.0f).withExtraKerningFactor (0.2f));
+    g.drawText (info, juce::Rectangle<float> (0.0f, kTopH + 4.0f, (float) kW, 14.0f), juce::Justification::centred, false);
 }
 
 void Main::drawPlant (juce::Graphics& g)
@@ -225,53 +287,76 @@ void Main::drawPlant (juce::Graphics& g)
     juce::Graphics::ScopedSaveState ss (g);
     g.reduceClipRegion (kPlantArea.toNearestInt());
 
-    // orbits: how far a first branch reaches
-    for (int k = 1; k <= 3; ++k)
+    // faint orbits, the outer one dotted
+    for (int k = 0; k < 3; ++k)
     {
-        const float r = branchLen (1) * (float) k / 3.0f;
-        g.setColour (faint (k == 3 ? 0.07f : 0.045f)); g.drawEllipse (kC.x - r, kC.y - r, 2 * r, 2 * r, 1.0f);
-    }
-    // degree ticks on the outer orbit
-    for (int i = 0; i < 72; ++i)
-    {
-        const float a = (float) i * kTau / 72.0f, r = branchLen (1), l = (i % 6 == 0) ? 6.0f : 3.0f;
-        g.setColour (faint (i % 6 == 0 ? 0.16f : 0.08f));
-        g.drawLine (kC.x + std::cos (a) * r, kC.y + std::sin (a) * r, kC.x + std::cos (a) * (r + l), kC.y + std::sin (a) * (r + l), 1.0f);
+        const float r = branchLen (1) * (k == 0 ? 0.4f : k == 1 ? 0.74f : 1.06f);
+        juce::Path c; c.addEllipse (kC.x - r, kC.y - r, 2 * r, 2 * r);
+        g.setColour (kRing);
+        if (k < 2) g.strokePath (c, juce::PathStrokeType (1.0f));
+        else { juce::Path dd; const float dl[] = { 1.2f, 5.0f }; juce::PathStrokeType (1.0f).createDashedStroke (dd, c, dl, 2); g.fillPath (dd); }
     }
 
-    // branches: thin straight lines, fainter with every generation
+    // branches: tapered ink with thorns, drawn as far as they have grown
     for (auto& l : leaves)
     {
-        g.setColour (faint (std::max (0.3f, 0.85f - 0.15f * (float) (l.gen - 1))));
-        g.drawLine ({ l.base, l.tip }, 1.0f);
-    }
-    // leaves: white squares; the selected one is lime with a frame
-    for (auto& l : leaves)
-    {
-        const bool sel = l.id == selectedId, hov = l.id == hoverNode;
-        const float grown = std::min (1.0f, l.shown / std::max (0.05f, l.length));
-        const float s = (sel ? 8.0f : l.geno ? 6.0f : 5.0f) * (0.4f + 0.6f * grown) + 3.0f * l.flash;
-        auto c = sel ? kAcc : kInk;
-        if (l.flash > 0.01f) c = c.interpolatedWith (kAcc, l.flash);
-        if (! sel && ! hov) c = c.withAlpha (0.9f);
-        square (g, l.tip, s, c);
-        if (sel) square (g, l.tip, s + 9.0f, kAcc.withAlpha (0.7f), false);
-        else if (hov) square (g, l.tip, s + 7.0f, faint (0.5f), false);
-        if (hov)
+        if (l.grow <= 0.0f || l.pts.size() < 2) continue;
+        const int n = (int) l.pts.size() - 1;
+        const float m = (float) n * l.grow;
+        const int full = std::min (n, (int) m);
+        std::vector<juce::Point<float>> pt (l.pts.begin(), l.pts.begin() + full + 1);
+        if (full < n) { const float f = m - (float) full; pt.push_back (l.pts[(size_t) full] + (l.pts[(size_t) full + 1] - l.pts[(size_t) full]) * f); }
+        const float w0 = (l.gen <= 1 ? 3.3f : l.gen == 2 ? 2.0f : 1.45f), w1 = (l.gen <= 1 ? 1.4f : 0.9f);
+        juce::Path body; std::vector<juce::Point<float>> left, right;
+        for (size_t i = 0; i < pt.size(); ++i)
         {
-            const juce::String t = l.match >= 0.0f ? juce::String (juce::roundToInt (l.match)) + "%" : "GEN " + juce::String (l.gen);
-            g.setColour (kInk); g.setFont (font (10.0f, true).withExtraKerningFactor (0.1f));
-            g.drawText (t, juce::Rectangle<float> (l.tip.x + 10.0f, l.tip.y - 7.0f, 60.0f, 14.0f), juce::Justification::centredLeft, false);
+            const auto a = pt[i > 0 ? i - 1 : 0], b = pt[std::min (pt.size() - 1, i + 1)];
+            auto dir = b - a; const float dl = std::max (1.0e-3f, dir.getDistanceFromOrigin()); dir /= dl;
+            const float t = std::min (1.0f, (float) i / (float) n), w = (w0 + (w1 - w0) * t) * 0.5f;
+            const juce::Point<float> nrm (-dir.y * w, dir.x * w);
+            left.push_back (pt[i] + nrm); right.push_back (pt[i] - nrm);
+        }
+        body.startNewSubPath (left[0]);
+        for (size_t i = 1; i < left.size(); ++i) body.lineTo (left[i]);
+        for (size_t i = right.size(); i-- > 0;) body.lineTo (right[i]);
+        body.closeSubPath();
+        g.setColour (kGreen); g.fillPath (body);
+        g.fillEllipse (pt[0].x - w0 * 0.5f, pt[0].y - w0 * 0.5f, w0, w0);
+        g.setColour (kThorn);
+        for (auto& th : l.thorns) if ((float) th.i < m) g.drawLine ({ th.a, th.b }, l.gen <= 1 ? 1.1f : 0.9f);
+    }
+
+    // sounds: ink circles on paper; the selected one red with a ring; a played one sends out a ripple
+    for (auto& l : leaves)
+    {
+        if (l.ready < 0.0f) continue;
+        const bool sel = l.id == selectedId, hov = l.id == hoverNode;
+        const float r = dotR (l.gen) * std::min (1.0f, 0.45f + l.ready / 0.18f);
+        dot (g, l.tip, r, sel ? kRed : kPaper, sel ? kRed : kInk, 1.4f);
+        if (sel) ring (g, l.tip, r + 5.0f, kRed, 0.9f);
+        else if (hov) ring (g, l.tip, r + 5.0f, kMuted, 0.9f);
+        if (l.flash > 0.01f) ring (g, l.tip, r + 4.0f + (1.0f - l.flash) * 20.0f, kRed.withAlpha (l.flash), 1.0f);
+        if (hov && l.match >= 0.0f)
+        {
+            g.setColour (kMuted); g.setFont (font (10.0f).withExtraKerningFactor (0.1f));
+            g.drawText (juce::String (juce::roundToInt (l.match)) + "%", juce::Rectangle<float> (l.tip.x + r + 9.0f, l.tip.y - 7.0f, 60.0f, 14.0f), juce::Justification::centredLeft, false);
         }
     }
 
-    // the seed: a square frame; lit when the sample is there
+    // the seed: a circle with a green core; while the first sounds grow, a red ring fills around it
     {
         const bool sel = selectedId == 0, hov = hoverNode == 0;
-        square (g, kC, 15.0f, hasSource ? kInk : kDim, false, 1.3f);
-        if (hasSource) square (g, kC, 5.0f + 4.0f * seedFlash + 2.0f * level, sel ? kAcc : kInk.interpolatedWith (kAcc, seedFlash));
-        if (sel && hasSource) square (g, kC, 26.0f, kAcc.withAlpha (0.7f), false);
-        else if (hov) square (g, kC, 24.0f, faint (0.4f), false);
+        dot (g, kC, 13.0f, kPaper, hasSource ? kInk : kMuted, 1.5f);
+        if (hasSource) { const float cr = 4.5f + 2.5f * level + 2.0f * seedFlash; g.setColour (kGreen); g.fillEllipse (kC.x - cr, kC.y - cr, 2 * cr, 2 * cr); }
+        if (seedFlash > 0.01f) ring (g, kC, 17.0f + (1.0f - seedFlash) * 22.0f, kRed.withAlpha (seedFlash), 1.0f);
+        if (growing)
+        {
+            ring (g, kC, 26.0f, kRing, 1.8f);
+            juce::Path arc; arc.addCentredArc (kC.x, kC.y, 26.0f, 26.0f, 0.0f, 0.0f, kTau * std::max (0.01f, progress), true);
+            g.setColour (kRed); g.strokePath (arc, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        }
+        else if (sel && hasSource) ring (g, kC, 19.0f, kRed, 0.9f);
+        else if (hov) ring (g, kC, 19.0f, kMuted, 0.9f);
     }
 
     // the branch being dragged out
@@ -281,74 +366,82 @@ void Main::drawPlant (juce::Graphics& g)
         int gen = 1; for (auto& l : leaves) if (l.id == dragFrom) gen = l.gen + 1;
         const float r = branchLen (gen) * dragLength;
         const auto b = a + juce::Point<float> (std::cos (dragAngle), std::sin (dragAngle)) * r;
-        juce::Path ring; ring.addEllipse (a.x - r, a.y - r, 2 * r, 2 * r);
-        juce::Path dashed; const float dl[] = { 2.0f, 5.0f };
-        juce::PathStrokeType (1.0f).createDashedStroke (dashed, ring, dl, 2);
-        g.setColour (faint (0.25f)); g.fillPath (dashed);
+        juce::Path rg; rg.addEllipse (a.x - r, a.y - r, 2 * r, 2 * r);
+        juce::Path dashed; const float dl[] = { 1.5f, 5.0f };
+        juce::PathStrokeType (1.0f).createDashedStroke (dashed, rg, dl, 2);
+        g.setColour (kThorn.withAlpha (0.5f)); g.fillPath (dashed);
         juce::Path line; line.startNewSubPath (a); line.lineTo (b);
         juce::Path dline; const float dl2[] = { 4.0f, 3.0f };
-        juce::PathStrokeType (1.0f).createDashedStroke (dline, line, dl2, 2);
-        g.setColour (kAcc); g.fillPath (dline);
-        square (g, b, 8.0f, kAcc, false, 1.2f);
-        g.setFont (font (10.0f, true));
-        g.drawText (juce::String (juce::roundToInt (dragLength * 100.0f)) + "%", juce::Rectangle<float> (b.x + 10.0f, b.y - 7.0f, 50.0f, 14.0f), juce::Justification::centredLeft, false);
+        juce::PathStrokeType (1.2f).createDashedStroke (dline, line, dl2, 2);
+        g.setColour (kGreen); g.fillPath (dline);
+        ring (g, b, dotR (gen), kRed, 1.3f);
+        g.setColour (kRed); g.setFont (font (10.0f));
+        g.drawText (juce::String (juce::roundToInt (dragLength * 100.0f)) + "%", juce::Rectangle<float> (b.x + 12.0f, b.y - 7.0f, 50.0f, 14.0f), juce::Justification::centredLeft, false);
     }
 
-    // empty states
+    // hints
     juce::String s;
     if (! hasSource) s = "DROP A SAMPLE ANYWHERE TO PLANT A SEED";
-    else if (growing) s = "DISTILLING SOUNDS THAT RESEMBLE YOUR SAMPLE";
-    else if (leaves.empty()) s = "PRESS ALEMBIC, OR DRAG FROM THE SEED TO GROW A BRANCH";
+    else if (growing) s = "GROWING SOUNDS FROM YOUR SAMPLE  /  CLICK ANY READY ONE TO PLAY IT";
+    else if (leaves.empty()) s = "PRESS MUTATE TO GROW SOUNDS FROM YOUR SAMPLE";
     if (s.isNotEmpty() && dnaAnim < 0.5f)
     {
-        g.setColour (kDim); g.setFont (font (10.5f, true).withExtraKerningFactor (0.22f));
-        g.drawText (s, juce::Rectangle<float> (0.0f, kBarY - 34.0f, (float) kW, 14.0f), juce::Justification::centred, false);
+        g.setColour (kMuted); g.setFont (font (10.0f).withExtraKerningFactor (0.2f));
+        g.drawText (s, juce::Rectangle<float> (0.0f, kBarY - 30.0f, (float) kW, 14.0f), juce::Justification::centred, false);
     }
 }
 
 void Main::drawBar (juce::Graphics& g)
 {
-    g.setColour (faint (0.08f)); g.fillRect (24.0f, kBarY, (float) kW - 48.0f, 1.0f);
-    auto word = [&] (Ctl c, const juce::String& t, juce::Colour col, bool on = false)
+    g.setColour (kLine); g.fillRect (24.0f, kBarY, (float) kW - 48.0f, 1.0f);
+    auto word = [&] (Ctl c, const juce::String& t, bool on = false)
     {
         const auto r = ctlRect[(size_t) c];
         const bool hot = hoverCtl == c;
-        drawWord (g, t, r, hot ? (col == kAcc ? kAcc.brighter (0.3f) : kInk) : col);
-        if (on || hot) { g.setColour ((on ? kAcc : kInk).withAlpha (on ? 0.9f : 0.5f)); g.fillRect (r.getX(), r.getBottom() - 3.0f, wordWidth (t), 1.0f); }
+        drawWord (g, t, r, hot || on ? kInk : kWord);
+        if (on) { g.setColour (kInk); g.fillRect (r.getX(), r.getBottom() - 4.0f, wordWidth (t), 1.0f); }
     };
-    auto valueWord = [&] (Ctl c, const juce::String& name, const juce::String& value, float frac)
+    auto slider = [&] (Ctl c, const juce::String& name, const juce::String& value, float frac, juce::Colour fill)
     {
         const auto r = ctlRect[(size_t) c];
         const bool hot = hoverCtl == c || pressCtl == c;
-        const float nw = wordWidth (name + " ");
-        drawWord (g, name, r, hot ? kInk : kDim);
-        drawWord (g, value, r.withTrimmedLeft (nw), kInk);
-        const float tw = wordWidth (name + " " + value);
-        g.setColour (faint (0.12f)); g.fillRect (r.getX(), r.getBottom() - 3.0f, tw, 1.0f);
-        g.setColour (hot ? kAcc : kInk.withAlpha (0.7f)); g.fillRect (r.getX(), r.getBottom() - 3.0f, tw * std::clamp (frac, 0.0f, 1.0f), 1.0f);
+        const float nw = wordWidth (name);
+        drawWord (g, name, r, hot ? kInk : kMuted);
+        const float tx = r.getX() + nw + 8.0f, ty = r.getCentreY();
+        g.setColour (kTrack); g.fillRect (tx, ty - 0.5f, kTrackW, 1.0f);
+        g.setColour (hot ? kRed : fill); g.fillRect (tx, ty - 1.5f, kTrackW * std::clamp (frac, 0.0f, 1.0f), 3.0f);
+        drawWord (g, value, r.withTrimmedLeft (nw + 16.0f + kTrackW), kValue);
     };
 
-    if (growing) word (cGenopatch, "DISTILLING " + juce::String (juce::roundToInt (progress * 100.0f)) + "%", kAcc, true);
-    else word (cGenopatch, "ALEMBIC", kAcc);
-    word (cMutate, "MUTATE", kDim);
+    {   // MUTATE: the main action, in red; while the first sounds grow it shows how far
+        const auto r = ctlRect[(size_t) cMutate];
+        const juce::String t = growing ? "MUTATE " + juce::String (juce::roundToInt (progress * 100.0f)) + "%" : juce::String ("MUTATE");
+        drawWord (g, t, r, hoverCtl == cMutate && ! growing ? kRed.darker (0.35f) : kRed, true);
+        if (hoverCtl == cMutate && ! growing) { g.setColour (kRed); g.fillRect (r.getX(), r.getBottom() - 4.0f, wordWidth (t, true), 1.0f); }
+    }
     const float mut = proc.apvts.getRawParameterValue ("chaos")->load();
-    valueWord (cMutAmount, "MUTATION", juce::String (juce::roundToInt (mut)) + "%", mut / 100.0f);
+    slider (cMutAmount, "MUTATION", juce::String (juce::roundToInt (mut)) + "%", mut / 100.0f, kGreen);
     const float vol = proc.apvts.getRawParameterValue ("volume")->load();
-    valueWord (cVolume, "VOLUME", juce::String (vol, 1) + " dB", (vol + 24.0f) / 30.0f);
-    const bool gate = proc.apvts.getRawParameterValue ("gate")->load() > 0.5f;
-    word (cGate, "NOTE CUT", gate ? kInk : kDim, gate);
-    word (cReset, "RESET", kDim);
-    word (cDna, "DNA", dnaOpen ? kInk : kDim, dnaOpen);
-    const int pct = juce::roundToInt ((float) getTopLevelComponent()->getWidth() / (float) kW * 100.0f);
-    word (cScale, "SCALE " + juce::String (pct) + "%", kDim);
+    slider (cVolume, "VOLUME", juce::String (vol, 1) + " dB", (vol + 24.0f) / 30.0f, kGreen);
+
+    {   // how many sounds the plant has (how many are ready while it grows)
+        int ready = 0; for (auto& l : leaves) if (l.ready >= 0.0f) ++ready;
+        const juce::String t = ! hasSource ? juce::String() : leaves.empty() ? juce::String ("SEED")
+                             : growing ? juce::String (ready) + " READY" : juce::String ((int) leaves.size()) + " SOUNDS";
+        const auto rr = ctlRect[(size_t) cReset];
+        g.setColour (kMuted); g.setFont (wordFont (false));
+        g.drawText (t, juce::Rectangle<float> (rr.getX() - 140.0f, rr.getY(), 116.0f, rr.getHeight()), juce::Justification::centredRight, false);
+    }
+    word (cReset, "RESET");
+    word (cDna, "DNA", dnaOpen);
 
     // GRAB SAMPLE with a tiny output meter in front of it
     const auto gr = ctlRect[(size_t) cGrab];
-    word (cGrab, "GRAB SAMPLE", hasSource ? kInk : kDim);
-    const float lw = 28.0f, lx = gr.getX() - lw - 14.0f, ly = gr.getCentreY() - 0.5f;
-    g.setColour (faint (0.12f)); g.fillRect (lx, ly, lw, 1.0f);
+    word (cGrab, "GRAB SAMPLE");
+    const float lw = 26.0f, lx = gr.getX() - lw - 14.0f, ly = gr.getCentreY() - 0.5f;
+    g.setColour (kTrack); g.fillRect (lx, ly, lw, 1.0f);
     const float db = level > 1.0e-6f ? 20.0f * std::log10 (level) : -100.0f;
-    g.setColour (db > -1.0f ? juce::Colour (0xffff6a5c) : kAcc); g.fillRect (lx, ly - 0.5f, lw * std::clamp ((db + 48.0f) / 48.0f, 0.0f, 1.0f), 2.0f);
+    g.setColour (db > -1.0f ? kRed : kGreen); g.fillRect (lx, ly - 1.0f, lw * std::clamp ((db + 48.0f) / 48.0f, 0.0f, 1.0f), 3.0f);
 }
 
 void Main::drawDna (juce::Graphics& g)
@@ -356,8 +449,8 @@ void Main::drawDna (juce::Graphics& g)
     juce::Graphics::ScopedSaveState ss (g);
     g.setOpacity (dnaAnim);
     g.addTransform (juce::AffineTransform::translation (0.0f, (1.0f - dnaAnim) * 16.0f));
-    g.setColour (kBg.withAlpha (0.94f)); g.fillRect (kDna.expanded (24.0f, 8.0f).withBottom (kBarY));
-    g.setColour (faint (0.08f)); g.fillRect (kDna.getX(), kDna.getY() - 8.0f, kDna.getWidth(), 1.0f);
+    g.setColour (kPaper.withAlpha (0.96f)); g.fillRect (kDna.expanded (24.0f, 8.0f).withBottom (kBarY));
+    g.setColour (kLine); g.fillRect (kDna.getX(), kDna.getY() - 8.0f, kDna.getWidth(), 1.0f);
     const bool editable = selectedId > 0 && ! growing;
     const float cw = kDna.getWidth() / (float) poly::kNumElements;
     for (int i = 0; i < poly::kNumElements; ++i)
@@ -365,24 +458,24 @@ void Main::drawDna (juce::Graphics& g)
         const auto col = juce::Rectangle<float> (kDna.getX() + cw * (float) i, kDna.getY(), cw, kDna.getHeight()).reduced (10.0f, 6.0f);
         const float v = editable ? genes[(size_t) i] : 0.0f;
         const bool hot = editable && (hoverGene == i || dragGene == i);
-        drawWord (g, poly::element (i).name, col.withHeight (16.0f), editable ? (hot ? kInk : kDim) : kDim.withAlpha (0.5f), true, 10.5f);
+        drawWord (g, poly::element (i).name, col.withHeight (16.0f), editable ? (hot ? kInk : kMuted) : kMuted.withAlpha (0.5f), false, 10.5f);
         if (editable)
         {
-            g.setColour (kInk); g.setFont (font (18.0f));
+            g.setColour (kValue); g.setFont (font (18.0f));
             g.drawText (juce::String (juce::roundToInt (v * 100.0f)), col.withTrimmedTop (18.0f).withHeight (24.0f), juce::Justification::centredLeft, false);
         }
         const float y = col.getBottom() - 6.0f;
-        g.setColour (faint (0.12f)); g.fillRect (col.getX(), y, col.getWidth(), 1.0f);
+        g.setColour (kTrack); g.fillRect (col.getX(), y, col.getWidth(), 1.0f);
         if (editable)
         {
-            g.setColour (hot ? kAcc : kInk); g.fillRect (col.getX(), y, col.getWidth() * v, 1.0f);
-            square (g, { col.getX() + col.getWidth() * v, y + 0.5f }, 5.0f, hot ? kAcc : kInk);
+            g.setColour (hot ? kRed : kGreen); g.fillRect (col.getX(), y - 0.5f, col.getWidth() * v, 2.0f);
+            dot (g, { col.getX() + col.getWidth() * v, y + 0.5f }, 3.5f, hot ? kRed : kPaper, hot ? kRed : kGreen, 1.2f);
         }
     }
     if (! editable)
     {
-        g.setColour (kDim); g.setFont (font (10.5f, true).withExtraKerningFactor (0.2f));
-        g.drawText (growing ? "DNA OPENS WHEN THE ALEMBIC IS DONE" : "SELECT A LEAF TO SHAPE ITS DNA", kDna.withTrimmedTop (22.0f).withHeight (20.0f), juce::Justification::centred, false);
+        g.setColour (kMuted); g.setFont (font (10.5f).withExtraKerningFactor (0.2f));
+        g.drawText (growing ? "DNA OPENS WHEN THE PLANT HAS GROWN" : "SELECT A SOUND TO SHAPE ITS DNA", kDna.withTrimmedTop (22.0f).withHeight (20.0f), juce::Justification::centred, false);
     }
 }
 
@@ -391,9 +484,14 @@ int Main::nodeAt (juce::Point<float> p) const
 {
     if (! kPlantArea.contains (p) || (dnaOpen && p.y > kDna.getY() - 8.0f)) return -2;
     int best = -2; float bd = 1.0e9f;
-    for (auto& l : leaves) { const float d = l.tip.getDistanceFrom (p); if (d < 14.0f && d < bd) { bd = d; best = l.id; } }
+    for (auto& l : leaves)
+    {
+        if (l.ready < 0.0f) continue;      // not grown yet: not playable yet
+        const float d = l.tip.getDistanceFrom (p);
+        if (d < dotR (l.gen) + 8.0f && d < bd) { bd = d; best = l.id; }
+    }
     if (best >= 0) return best;
-    if (p.getDistanceFrom (kC) < 16.0f) return 0;
+    if (p.getDistanceFrom (kC) < 18.0f) return 0;
     return -2;
 }
 
@@ -405,7 +503,7 @@ int Main::geneAt (juce::Point<float> p) const
 
 Main::Ctl Main::ctlAt (juce::Point<float> p) const
 {
-    for (int c = 1; c < kNumCtl; ++c) if (ctlRect[(size_t) c].expanded (6.0f, 4.0f).contains (p)) return (Ctl) c;
+    for (int c = 1; c < kNumCtl; ++c) if (ctlRect[(size_t) c].expanded (4.0f, 3.0f).contains (p)) return (Ctl) c;
     return cNone;
 }
 
@@ -448,8 +546,8 @@ void Main::mouseDrag (const juce::MouseEvent& e)
     const float dx = (float) e.getDistanceFromDragStartX();
     auto setParam = [&] (const char* id, float frac) { if (auto* prm = proc.apvts.getParameter (id)) prm->setValueNotifyingHost (std::clamp (frac, 0.0f, 1.0f)); };
     const float fine = e.mods.isShiftDown() ? 0.2f : 1.0f;
-    if (pressCtl == cMutAmount) { setParam ("chaos", dragValueStart + dx * fine / 200.0f); return; }
-    if (pressCtl == cVolume)    { setParam ("volume", dragValueStart + dx * fine / 200.0f); return; }
+    if (pressCtl == cMutAmount) { setParam ("chaos", dragValueStart + dx * fine / 160.0f); return; }
+    if (pressCtl == cVolume)    { setParam ("volume", dragValueStart + dx * fine / 160.0f); return; }
     if (pressCtl == cGrab && hasSource && e.getDistanceFromDragStart() > 6)
     {
         pressCtl = cNone;
@@ -485,10 +583,8 @@ void Main::mouseUp (const juce::MouseEvent& e)
         switch (pressCtl)
         {
             case cSampleBox: browse(); break;
-            case cGenopatch: if (! hasSource) errorTimer = 2.5f; else if (! growing) proc.startAlembic(); break;
-            case cMutate:    if (! hasSource) errorTimer = 2.5f; else if (! growing) proc.mutate(); break;
+            case cMutate:    if (! hasSource) errorTimer = 2.5f; else proc.pressMutate(); break;
             case cReset:     if (! growing) proc.resetPlant(); break;
-            case cGate:      if (auto* prm = proc.apvts.getParameter ("gate")) prm->setValueNotifyingHost (prm->getValue() > 0.5f ? 0.0f : 1.0f); break;
             case cGrab:      proc.auditionSelected(); break;
             case cDna:       dnaOpen = ! dnaOpen; break;
             case cScale:     showScaleMenu(); break;
@@ -525,16 +621,11 @@ void Main::showScaleMenu()
 void Main::showLeafMenu (int id)
 {
     juce::PopupMenu m;
-    if (id == 0)
-    {
-        m.addItem (1, "Play the sample");
-        m.addItem (2, "Distill with the Alembic", ! growing);
-    }
+    if (id == 0) m.addItem (1, "Play the sample");
     else
     {
         m.addItem (1, "Play");
-        m.addItem (3, "Distill more from here", ! growing);
-        m.addItem (4, "Grow 6 branches (mutate)", ! growing);
+        m.addItem (4, "Mutate from here", ! growing);
         m.addSeparator();
         m.addItem (5, "Keep only this branch", ! growing);
         m.addItem (6, "Delete this branch", ! growing);
@@ -547,8 +638,6 @@ void Main::showLeafMenu (int id)
         switch (r)
         {
             case 1: p.select (id, true); break;
-            case 2: p.startAlembic (0); break;
-            case 3: p.select (id, false); p.startAlembic (id); break;
             case 4: p.select (id, false); p.mutate(); break;
             case 5: p.keepOnly (id); break;
             case 6: p.deleteBranch (id); break;

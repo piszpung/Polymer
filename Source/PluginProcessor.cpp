@@ -11,7 +11,6 @@ juce::AudioProcessorValueTreeState::ParameterLayout PolymerAudioProcessor::creat
     p.push_back (std::make_unique<AudioParameterFloat> (
         ParameterID { "chaos", 1 }, "Mutation", NormalisableRange<float> (0.0f, 100.0f, 0.1f), 45.0f,
         AudioParameterFloatAttributes().withLabel ("%")));
-    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "gate", 1 }, "Gate", false));
     p.push_back (std::make_unique<AudioParameterFloat> (
         ParameterID { "volume", 2 }, "Volume", NormalisableRange<float> (-24.0f, 6.0f, 0.1f), 0.0f,
         AudioParameterFloatAttributes().withLabel ("dB")));
@@ -23,7 +22,6 @@ PolymerAudioProcessor::PolymerAudioProcessor()
       apvts (*this, nullptr, "PARAMS", createLayout())
 {
     pMutation = apvts.getRawParameterValue ("chaos");
-    pGate = apvts.getRawParameterValue ("gate");
     pVolume = apvts.getRawParameterValue ("volume");
     formats.registerBasicFormats();
     net.load (BinaryData::alembic_net_pnet, (size_t) BinaryData::alembic_net_pnetSize);   // without it the Alembic still works, from scratch
@@ -103,7 +101,7 @@ void PolymerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
         synth.render (L + from, R + from, to - from);
     };
 
-    const bool cut = pGate->load() > 0.5f;
+    constexpr float bendRange = 2.0f;           // the usual +/- 2 semitones
     int pos = 0;
     for (const auto meta : midi)
     {
@@ -112,16 +110,17 @@ void PolymerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
         const auto m = meta.getMessage();
         if (m.isNoteOn() && hasAudioSource.load())
         {
-            if (sample != nullptr) sampler.noteOn (m.getNoteNumber(), m.getFloatVelocity(), sample, false);
-            else synth.noteOn (activePatch.load(), m.getNoteNumber(), m.getFloatVelocity());
+            const int note = m.getNoteNumber();
+            if (sample != nullptr) sampler.noteOn (note, m.getFloatVelocity(), sample, false);
+            else synth.noteOn (activePatch.load(), note, m.getFloatVelocity());
             lastTriggerId.store (sel);
             triggerCount.fetch_add (1);
         }
-        else if (m.isNoteOff())                         { sampler.noteOff (m.getNoteNumber(), cut); synth.noteOff (m.getNoteNumber()); }
+        else if (m.isNoteOff()) { const int note = m.getNoteNumber(); sampler.noteOff (note, false); synth.noteOff (note); }   // the sample plays to its end
         else if (m.isAllNotesOff() || m.isAllSoundOff()) { sampler.allOff(); synth.releaseAll(); }
         else if (m.isPitchWheel())
         {
-            const float b = (float) (m.getPitchWheelValue() - 8192) / 8192.0f * 2.0f;
+            const float b = (float) (m.getPitchWheelValue() - 8192) / 8192.0f * bendRange;
             sampler.setPitchBend (b); synth.setPitchBend (b);
         }
     }
@@ -266,6 +265,11 @@ void PolymerAudioProcessor::setSource (poly::Audio&& a, bool wasTrimmed, const j
         refRms = rms;
         holdSeconds = t.valid() ? (float) (t.hold / poly::Target::kRate) : 1.0f;
         rootGuess = t.valid() ? t.root : 0.0f;
+        // what branches grown straight from the seed start from (before any ALEMBIC): the network's guess at once,
+        // refined in the background for about a second
+        seedBase = poly::Patch(); seedBase.root = rootGuess;
+        if (t.valid() && net.ready()) seedBase = net.guess (t);
+        poly::calibrateLevel (seedBase, rms);
         holdSecondsForAudio.store (holdSeconds);
         sourceFlac = std::move (block);
         sourcePeaks = snd->peaks;
@@ -273,6 +277,8 @@ void PolymerAudioProcessor::setSource (poly::Audio&& a, bool wasTrimmed, const j
     }
     hasAudioSource.store (true);
     growRequest.store (false);
+    seedRequest.store (true);
+    worker.notify();
     trimmed.store (wasTrimmed);
     sampleVersion.fetch_add (1);
     bump();
@@ -307,7 +313,7 @@ poly::Patch PolymerAudioProcessor::branchPatchLocked (int parentId, float angle,
         const Node* best = nullptr;
         for (auto& nd : nodes) if (nd.geno && nd.parent == 0 && (best == nullptr || nd.match > best->match)) best = &nd;
         if (best) base = best->patch;
-        else { base = poly::Patch(); base.root = rootGuess; }
+        else base = seedBase;   // no ALEMBIC yet: start from the quick guess of the sample (not a plain saw)
     }
     return poly::mutate (base, (uint32_t) (parentId * 7919 + 17), angle, std::clamp (length, 0.0f, 1.0f));
 }
@@ -408,14 +414,16 @@ void PolymerAudioProcessor::mutate()
 {
     int parent;
     float base;
-    { const juce::ScopedLock sl (lock); parent = selected; base = 0.0f; if (const Node* p = findLocked (parent)) base = p->angle; }
-    const float len = 0.12f + 0.85f * pMutation->load() * 0.01f;
     juce::Random r;
+    { const juce::ScopedLock sl (lock); parent = selected; base = r.nextFloat() * 6.2831853f; if (const Node* p = findLocked (parent); p != nullptr && p->id > 0) base = p->angle; }
+    const float len = 0.12f + 0.85f * pMutation->load() * 0.01f;
+    const int count = kMutateMin + r.nextInt (kMutateMax - kMutateMin + 1);
+    const float fan = parent == 0 ? 6.2831853f * (1.0f - 1.0f / (float) count) : 1.5f + 0.5f * r.nextFloat();
     int last = -1;
-    for (int i = 0; i < kMutateCount; ++i)
+    for (int i = 0; i < count; ++i)
     {
-        const float a = base + (float) (i - (kMutateCount - 1) * 0.5f) * 0.5f + r.nextFloat() * 0.2f;
-        last = growBranch (parent, a, len * (0.8f + 0.4f * r.nextFloat()));
+        const float a = base + ((float) i / (float) (count - 1) - 0.5f) * fan + (r.nextFloat() - 0.5f) * 0.3f;
+        last = growBranch (parent, a, len * (0.75f + 0.5f * r.nextFloat()));
     }
     if (last >= 0) select (last, true);
 }
@@ -634,6 +642,25 @@ bool PolymerAudioProcessor::loadSampleFile (const juce::File& file)
 //==============================================================================
 // Alembic worker
 //==============================================================================
+void PolymerAudioProcessor::refineSeedBase (juce::Thread& t)
+{
+    poly::Audio src; poly::Patch start; int ep; float ref;
+    { const juce::ScopedLock sl (lock); if (source == nullptr) return; src = source->audio; start = seedBase; ep = epoch; ref = refRms; }
+    const poly::Target target = poly::makeTarget (src);
+    if (! target.valid()) return;
+    poly::Search search (target, 4242, nullptr, &start);
+    const double t0 = juce::Time::getMillisecondCounterHiRes();
+    for (int r = 0; r < 12 && ! t.threadShouldExit() && ! growRequest.load(); ++r)
+    {
+        search.round();
+        if (r >= 1 && juce::Time::getMillisecondCounterHiRes() - t0 > 1500.0) break;
+    }
+    int bi = 0; for (int k = 1; k < poly::Search::kIslands; ++k) if (search.island (k).d < search.island (bi).d) bi = k;
+    poly::Patch best = search.island (bi).best;
+    const juce::ScopedLock sl (lock);
+    if (ep == epoch) { seedBase = best; (void) ref; }
+}
+
 void PolymerAudioProcessor::workerLoop (juce::Thread& t)
 {
     while (! t.threadShouldExit())
@@ -648,6 +675,7 @@ void PolymerAudioProcessor::workerLoop (juce::Thread& t)
                     else ++i;
             }
         }
+        if (seedRequest.exchange (false)) refineSeedBase (t);
         if (! growRequest.exchange (false)) { t.wait (200); continue; }
         int ep, from;
         { const juce::ScopedLock sl (lock); ep = epoch; from = growFrom; }
@@ -658,8 +686,139 @@ void PolymerAudioProcessor::workerLoop (juce::Thread& t)
     }
 }
 
+bool PolymerAudioProcessor::plantIsEmpty() const
+{
+    const juce::ScopedLock sl (lock);
+    for (auto& nd : nodes) if (nd.id > 0) return false;
+    return true;
+}
+
+void PolymerAudioProcessor::pressMutate()
+{
+    if (! hasSource() || growing.load()) return;
+    if (plantIsEmpty()) startAlembic (0); else mutate();
+}
+
+// The first MUTATE: six searches race to sound like the sample. At irregular moments the best unfinished one is
+// polished and becomes a sound on the plant (ready to play from then on, it never changes again); its variations
+// (mutations kept only when they still resemble the sample, MUTATION % sets how far they go) follow a moment later.
+void PolymerAudioProcessor::growFirst (juce::Thread& t, int ep)
+{
+    poly::Audio src;
+    { const juce::ScopedLock sl (lock); if (ep != epoch || source == nullptr) return; src = source->audio; }
+    const poly::Target target = poly::makeTarget (src);
+    if (! target.valid()) return;
+    poly::Patch hint;
+    const bool useHint = net.ready();
+    if (useHint) hint = net.guess (target);
+    juce::Random rnd ((juce::int64) juce::Time::currentTimeMillis());
+    poly::Search search (target, (uint64_t) juce::Time::currentTimeMillis() ^ 0x5bd1e995ull, nullptr, useHint ? &hint : nullptr);
+    poly::Evaluator judge (target);
+    const float mut = pMutation->load() * 0.01f;
+
+    // irregular layout: uneven gaps between the six directions, and when each one is ready
+    constexpr int kMain = kFirstMain;
+    std::array<float, kMain> dirs {}, due {};
+    { float gaps[kMain], sum = 0; for (auto& g : gaps) { g = 0.6f + 0.9f * rnd.nextFloat(); sum += g; }
+      float a = rnd.nextFloat() * 6.2831853f; for (int i = 0; i < kMain; ++i) { a += gaps[i] / sum * 6.2831853f; dirs[(size_t) i] = a; } }
+    for (auto& d : due) d = 0.12f + 0.8f * rnd.nextFloat();
+    std::sort (due.begin(), due.end()); due[kMain - 1] = 1.0f;
+    std::array<int, kMain> kids {}; kids.fill (1);
+    for (int k = kMain; k < kFirstTotal - kMain; ++k) ++kids[(size_t) rnd.nextInt (kMain)];
+    std::array<bool, poly::Search::kIslands> used {};
+
+    struct Pending { Node nd; double at; };
+    std::vector<Pending> pending;
+    int published = 0;
+    const double t0 = juce::Time::getMillisecondCounterHiRes();
+    auto now = [&] { return (juce::Time::getMillisecondCounterHiRes() - t0) / 1000.0; };
+    auto put = [&] (Node nd) -> bool
+    {
+        const juce::ScopedLock sl (lock);
+        if (ep != epoch) return false;
+        nd.id = nextId++;
+        nodes.push_back (nd);
+        pruneLocked();
+        ++published;
+        growProgress.store (std::min (0.99f, (float) published / (float) kFirstTotal));
+        return true;
+    };
+    auto flush = [&] (bool all) -> bool
+    {
+        for (size_t i = 0; i < pending.size();)
+            if (all || pending[i].at <= now())
+            {
+                const juce::ScopedLock sl (lock);
+                Node nd = pending[i].nd;
+                if (findLocked (nd.parent) == nullptr) { pending.erase (pending.begin() + (long) i); continue; }   // its parent was deleted meanwhile
+                pending.erase (pending.begin() + (long) i);
+                if (! put (nd)) return false;
+                bump();
+            }
+            else ++i;
+        return true;
+    };
+
+    const double budget = kAlembicSeconds;
+    int frozen = 0;
+    for (int r = 0; frozen < kMain; ++r)
+    {
+        if (t.threadShouldExit()) return;
+        { const juce::ScopedLock sl (lock); if (ep != epoch) return; }
+        search.round();
+        if (! flush (false)) return;
+        while (frozen < kMain && (now() >= due[(size_t) frozen] * budget || r >= 90) && r >= 2 + frozen)
+        {
+            int bi = -1;
+            for (int i = 0; i < poly::Search::kIslands; ++i)
+                if (! used[(size_t) i] && (bi < 0 || search.island (i).d < search.island (bi).d)) bi = i;
+            used[(size_t) bi] = true;
+            for (float step : { 0.08f, 0.03f }) search.polishOne (bi, step);
+            Node nd; nd.parent = 0; nd.gen = 1; nd.geno = true; nd.patch = search.island (bi).best;
+            nd.match = poly::Evaluator::matchPercent (search.island (bi).d);
+            nd.angle = dirs[(size_t) frozen]; nd.length = 0.45f + 0.55f * rnd.nextFloat();
+            if (! put (nd)) return;
+            int parentId; { const juce::ScopedLock sl (lock); parentId = nextId - 1; }
+            bump();
+            // its variations, a moment later (the angle is the direction of the change, as when you drag a branch out)
+            const int nk = kids[(size_t) frozen];
+            for (int c = 0; c < nk; ++c)
+            {
+                const float ang = nd.angle + (nk == 1 ? 0.0f : ((float) c / (float) (nk - 1) - 0.5f)) * (1.2f + 0.6f * rnd.nextFloat()) + (rnd.nextFloat() - 0.5f) * 0.35f;
+                const float len = std::clamp (0.12f + 0.85f * mut, 0.08f, 1.0f) * (0.75f + 0.5f * rnd.nextFloat());
+                poly::Patch best; float bd = 1.0e9f;
+                for (int k = 0; k < 3; ++k)
+                {
+                    poly::Patch q = poly::mutate (nd.patch, (uint32_t) rnd.nextInt(), ang + (rnd.nextFloat() - 0.5f) * 0.3f, len);
+                    const float d = judge.distance (q);
+                    if (d < bd) { bd = d; best = q; }
+                }
+                Node kid; kid.parent = parentId; kid.gen = 2; kid.patch = best; kid.match = poly::Evaluator::matchPercent (bd);
+                kid.angle = ang; kid.length = len;
+                pending.push_back ({ kid, now() + 0.3 + 1.2 * rnd.nextFloat() });
+            }
+            ++frozen;
+        }
+    }
+    // the last variations
+    while (! pending.empty())
+    {
+        if (t.threadShouldExit()) return;
+        { const juce::ScopedLock sl (lock); if (ep != epoch) return; }
+        if (! flush (false)) return;
+        t.wait (25);
+    }
+    // nothing picked while it grew: the closest match becomes the selected sound
+    const juce::ScopedLock sl (lock);
+    if (ep != epoch || selected != 0) return;
+    int best = -1; float bm = -1.0f;
+    for (auto& nd : nodes) if (nd.geno && nd.parent == 0 && nd.match > bm) { bm = nd.match; best = nd.id; }
+    if (best > 0) { selected = best; applySelectionLocked(); auditionReq.store (2); }
+}
+
 void PolymerAudioProcessor::runAlembic (juce::Thread& t, int ep, int fromId)
 {
+    if (fromId == 0) { growFirst (t, ep); return; }
     poly::Audio src;
     poly::Patch start;
     float parentAngle = 0.0f; int parentGen = 0;

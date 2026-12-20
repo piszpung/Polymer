@@ -39,9 +39,12 @@ int main (int argc, char** argv)
     proc.loadSampleFile (juce::File (argv[1]));
     run (ed, proc, 1.0f);
     shot (ed, dir.getChildFile ("2_seed.png"));
-    proc.startAlembic();
-    for (int i = 0; i < 40 && proc.getGrowProgress() < 0.35f; ++i) { juce::Thread::sleep (100); run (ed, proc, 0.1f); }
+    proc.pressMutate();
+    for (int i = 0; i < 400 && proc.getGrowProgress() < 0.3f; ++i) { juce::Thread::sleep (40); run (ed, proc, 0.04f); }
     shot (ed, dir.getChildFile ("3_growing.png"));
+    for (int i = 0; i < 400 && proc.getGrowProgress() < 0.65f; ++i) { juce::Thread::sleep (40); run (ed, proc, 0.04f); }
+    run (ed, proc, 0.3f);
+    shot (ed, dir.getChildFile ("3b_growing.png"));
     proc.waitUntilIdle (120000);
     run (ed, proc, 2.0f);
     shot (ed, dir.getChildFile ("4_genopatch_done.png"));
