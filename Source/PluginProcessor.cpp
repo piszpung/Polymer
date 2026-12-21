@@ -44,6 +44,7 @@ void PolymerAudioProcessor::prepareToPlay (double sr, int)
     sampler.prepare (sr);
     synth.prepare (sr);
     auditionVoice = -1;
+    lastVol = -1.0f;
 }
 
 //==============================================================================
@@ -117,6 +118,7 @@ void PolymerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
             triggerCount.fetch_add (1);
         }
         else if (m.isNoteOff()) { const int note = m.getNoteNumber(); sampler.noteOff (note, false); synth.noteOff (note); }   // the sample plays to its end
+        else if (m.isController() && m.getControllerNumber() == 64) synth.setPedal (m.getControllerValue() >= 64);
         else if (m.isAllNotesOff() || m.isAllSoundOff()) { sampler.allOff(); synth.releaseAll(); }
         else if (m.isPitchWheel())
         {
@@ -133,10 +135,13 @@ void PolymerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     }
 
     const float vol = juce::Decibels::decibelsToGain (pVolume->load());
-    float pk = 0.0f;
+    float pk = 0.0f, gain = (lastVol < 0.0f ? vol : lastVol) * 0.8f;
+    const float step = (vol * 0.8f - gain) / (float) n;
+    lastVol = vol;
     for (int i = 0; i < n; ++i)
     {
-        L[i] = poly::softClip (L[i] * 0.8f * vol); R[i] = poly::softClip (R[i] * 0.8f * vol);
+        gain += step;
+        L[i] = poly::softClip (L[i] * gain); R[i] = poly::softClip (R[i] * gain);
         pk = std::max (pk, std::max (std::fabs (L[i]), std::fabs (R[i])));
     }
     outPeak.store (std::max (outPeak.load (std::memory_order_relaxed), pk), std::memory_order_relaxed);
@@ -580,7 +585,7 @@ juce::File PolymerAudioProcessor::exportSound (int id, const juce::String& baseN
             sr = 48000.0;
             std::vector<float> L, R;
             const int hold = (int) (std::max (0.15f, holdSeconds) * sr);
-            poly::renderPatch (nd->patch, sr, 60, hold, hold + (int) (5.0 * sr), L, R, 3);
+            poly::renderPatchLive (nd->patch, sr, 60, hold, hold + (int) (5.0 * sr), L, R, 3);
             float pk = 0.0f; for (size_t i = 0; i < L.size(); ++i) pk = std::max (pk, std::max (std::fabs (L[i]), std::fabs (R[i])));
             if (pk < 1.0e-6f) return {};
             int last = (int) L.size() - 1;
@@ -745,7 +750,6 @@ void PolymerAudioProcessor::growFirst (juce::Thread& t, int ep)
     if (useHint) hint = net.guess (target);
     juce::Random rnd ((juce::int64) juce::Time::currentTimeMillis());
     poly::Search search (target, (uint64_t) juce::Time::currentTimeMillis() ^ 0x5bd1e995ull, nullptr, useHint ? &hint : nullptr);
-    poly::Evaluator judge (target);
     const float mut = pMutation->load() * 0.01f;
 
     // irregular layout: uneven gaps between the six directions, and when each one is ready
@@ -816,6 +820,7 @@ void PolymerAudioProcessor::growFirst (juce::Thread& t, int ep)
                 if (! used[(size_t) i] && (bi < 0 || search.island (i).d < search.island (bi).d)) bi = i;
             used[(size_t) bi] = true;
             for (float step : { 0.08f, 0.03f }) search.polishOne (bi, step);
+            search.setDone (bi);
             Node nd; nd.gen = 1; nd.geno = true; nd.patch = search.island (bi).best;
             nd.match = poly::Evaluator::matchPercent (search.island (bi).d);
             nd.angle = dirs[(size_t) frozen];
@@ -828,13 +833,11 @@ void PolymerAudioProcessor::growFirst (juce::Thread& t, int ep)
             {
                 const float ang = nd.angle + ((float) c - 0.5f * (float) (nk - 1)) * gap + (rnd.nextFloat() - 0.5f) * 0.2f;
                 const float len = std::clamp (0.12f + 0.85f * mut, 0.08f, 1.0f) * (0.75f + 0.5f * rnd.nextFloat());
-                poly::Patch best; float bd = 1.0e9f;
-                for (int k = 0; k < 3; ++k)
-                {
-                    poly::Patch q = poly::mutate (nd.patch, (uint32_t) rnd.nextInt(), ang + (rnd.nextFloat() - 0.5f) * 0.2f, len);
-                    const float d = judge.distance (q);
-                    if (d < bd) { bd = d; best = q; }
-                }
+                std::vector<poly::Patch> tries;
+                for (int k = 0; k < 3; ++k) tries.push_back (poly::mutate (nd.patch, (uint32_t) rnd.nextInt(), ang + (rnd.nextFloat() - 0.5f) * 0.2f, len));
+                const auto dist = search.distances (tries);
+                const size_t closest = (size_t) (std::min_element (dist.begin(), dist.end()) - dist.begin());
+                const poly::Patch best = tries[closest]; const float bd = dist[closest];
                 Node kid; kid.gen = 2; kid.patch = best; kid.match = poly::Evaluator::matchPercent (bd);
                 kid.angle = ang; kid.length = shownLength (len, soundDifference (nd.patch, best));
                 enqueue (kid, mainKey);
@@ -948,7 +951,7 @@ juce::AudioProcessorEditor* PolymerAudioProcessor::createEditor() { return new P
 void PolymerAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
     auto root = std::make_unique<juce::XmlElement> ("PolymerState");
-    root->setAttribute ("version", 9);
+    root->setAttribute ("version", 10);
     if (auto params = apvts.copyState().createXml()) root->addChildElement (params.release());
 
     const juce::ScopedLock sl (lock);
@@ -975,6 +978,7 @@ void PolymerAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
                 x->setAttribute ("geno", nd.geno);
                 x->setAttribute ("root", (double) nd.patch.root);
                 x->setAttribute ("level", (double) nd.patch.level);
+                x->setAttribute ("engine", nd.patch.rev);
                 x->setAttribute ("genes", genesToString (nd.patch));
             }
     }
@@ -1018,6 +1022,7 @@ void PolymerAudioProcessor::setStateInformation (const void* data, int size)
             nd.geno = x->getBoolAttribute ("geno");
             nd.patch.root = (float) x->getDoubleAttribute ("root");
             nd.patch.level = (float) juce::jlimit (0.01, 40.0, x->getDoubleAttribute ("level", 1.0));
+            nd.patch.rev = juce::jlimit (1, poly::kVoiceRev, x->getIntAttribute ("engine", 1));      // sounds saved by v11 or older keep playing on the engine they were made with
             if (findLocked (nd.parent) == nullptr) nd.parent = 0;
             nodes.push_back (nd);
             maxId = std::max (maxId, nd.id);

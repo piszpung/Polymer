@@ -70,7 +70,7 @@ int main (int argc, char** argv)
     proc.pressMutate();
     check ("the first MUTATE grows the plant", proc.isGrowing());
     check ("a second start while growing is refused", ! proc.startAlembic());
-    juce::Thread::sleep (6000);
+    for (int k = 0; k < 1000 && proc.getNodes().empty(); ++k) juce::Thread::sleep (10);      // until the first sound is ready
     const auto mid = proc.getNodes();
     check ("sounds appear one by one while it grows", proc.isGrowing() && mid.size() > 0 && mid.size() < 16 && proc.getGrowProgress() > 0.0f && proc.getGrowProgress() < 1.0f,
            std::to_string (mid.size()) + " sounds, progress " + std::to_string (proc.getGrowProgress()));
@@ -128,8 +128,12 @@ int main (int argc, char** argv)
             for (int k = 0; k < 200; ++k) { juce::MidiBuffer m; b2.clear(); proc.processBlock (b2, m); }
             return poly::detail::detectF0 (a);
         };
+        // (a plain sound at the same root: the distilled one may have a sub oscillator an octave down, which the pitch detector follows)
+        const int sel = proc.getSelected(); const auto kept = proc.patchOf (sel);
+        poly::Patch plain; plain.g[poly::gSub] = 0.0f; plain.g[poly::gSustain] = 1.0f; plain.root = kept.root; proc.setPatchForTest (sel, plain);
         settle (proc);
         const float f60 = f0Of (60), f72 = f0Of (72);
+        proc.setPatchForTest (sel, kept);
         check ("one octave up plays an octave higher", f60 > 0.0f && std::fabs (f72 / f60 - 2.0f) < 0.12f, std::to_string (f60) + " Hz -> " + std::to_string (f72) + " Hz");
     }
     {   // note-off releases the voice
@@ -287,7 +291,22 @@ int main (int argc, char** argv)
             float pk2; bool f3; const double en2 = play (p5, 40, 60, 20, f3, &pk2);
             check ("a v6 project (fewer genes) opens with all its branches and plays", p5.getNodes().size() == proc.getNodes().size() && en2 > 1e-4 && f3);
         }
-        const char junk[] = "garbage"; PolymerAudioProcessor p4; p4.setStateInformation (junk, sizeof junk);
+        {   // a v11 project does not know about engines: its sounds stay on the old one, new sounds keep theirs
+            auto x = juce::AudioProcessor::getXmlFromBinary (st.getData(), (int) st.getSize());
+            for (auto* b : x->getChildByName ("Plant")->getChildWithTagNameIterator ("Branch")) b->removeAttribute ("engine");
+            juce::MemoryBlock vb; juce::AudioProcessor::copyXmlToBinary (*x, vb);
+            PolymerAudioProcessor p6; p6.setPlayConfigDetails (0, 2, 48000.0, 512); p6.prepareToPlay (48000.0, 512);
+            p6.setStateInformation (vb.getData(), (int) vb.getSize());
+            const int id = p6.getSelected();
+            check ("a v11 project plays on the engine it was made with", id > 0 && p6.patchOf (id).rev == 1 && p2.patchOf (id).rev == poly::kVoiceRev);
+            // sustain pedal: the key is let go but the note is held until the pedal comes up
+            poly::Patch q; q.g[poly::gSustain] = 1.0f; q.g[poly::gRelease] = 0.1f; q.g[poly::gString] = 0.0f; p2.setPatchForTest (id, q);
+            settle (p2);
+            auto run = [&] (juce::MidiMessage msg, int blocks) { double e = 0; for (int k = 0; k < blocks; ++k) { juce::AudioBuffer<float> b (2, 512); juce::MidiBuffer m; if (k == 0) m.addEvent (msg, 0); p2.processBlock (b, m); if (k > blocks - 20) e += b.getRMSLevel (0, 0, 512); } return e; };
+            run (juce::MidiMessage::controllerEvent (1, 64, 127), 1); run (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 100), 20);
+            const double held = run (juce::MidiMessage::noteOff (1, 60), 300), gone = run (juce::MidiMessage::controllerEvent (1, 64, 0), 300);
+            check ("the sustain pedal holds a note and lets it go", held > 1e-2 && gone < 1e-4, std::to_string (held) + " then " + std::to_string (gone));
+        }        const char junk[] = "garbage"; PolymerAudioProcessor p4; p4.setStateInformation (junk, sizeof junk);
         check ("garbage state is ignored", ! p4.hasSource());
     }
 

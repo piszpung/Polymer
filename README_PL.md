@@ -121,3 +121,11 @@ Po każdej zmianie w repozytorium GitHub sam buduje instalatory i wrzuca je na s
   Ustawienia > Aplikacje ("Polymer (VST3)").
 - macOS: `Polymer-Setup-macOS.pkg` (VST3 i AU do `/Library/Audio/Plug-Ins`); przy pierwszym otwarciu: prawy klik > Otwórz.
 Potem w FL Studio: Options > Manage plugins > Find plugins.
+
+## Zmiany (wersja 12)
+- **Czystszy dźwięk**: nowe brzmienia liczą się z 2x nadpróbkowaniem, a fale piły i prostokąta są wygładzane także przy FM, więc w górze jest mniej fałszywych, "cyfrowych" tonów. Kosztuje to ok. 2x więcej CPU na głos niż w v11.
+- Brzmienie nie zależy już od częstotliwości próbkowania projektu (szum, najniższy bas, strojenie struny).
+- **Stare projekty grają jak dawniej**: dźwięki zapisane w v11 i wcześniej zostają na starym silniku.
+- Pedał sustain (CC 64), płynna zmiana głośności, kradzież głosu bez trzasku.
+- **MUTATE szybszy**: wyszukiwanie korzysta z 3/4 rdzeni, z niskim priorytetem, żeby nie przeszkadzać w graniu.
+- Eksport .wav brzmi dokładnie tak, jak klawisze.

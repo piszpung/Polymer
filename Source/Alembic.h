@@ -3,7 +3,7 @@
 // 1. The sample is analysed once (onset-aligned, up to 2.5 s, 22.05 kHz mono): a 32-band mel spectrogram, its loudness
 //    curve, how tonal or noisy every frame is, where the energy sits in every frame, its envelope and its pitch (YIN).
 //    The pitch sets the patch root so note 60 plays the sample's pitch.
-// 2. Six "islands" search at once (one thread each, as many as the CPU has cores) with CMA-ES: an evolution strategy that
+// 2. Six "islands" search at once (their renders are shared out over three quarters of the CPU) with CMA-ES: an evolution strategy that
 //    also learns which genes have to move together (a covariance matrix), so it finds good patches in fewer tries than
 //    random steps. Each island starts from different guesses read off the analysis, so the six results differ; each
 //    becomes one branch of the plant, and it grows while its match improves. At the end every island is polished
@@ -15,6 +15,7 @@
 
 #include "Synth.h"
 #include "Transmuter.h"   // Audio, detectF0, activeRms, resample
+#include <atomic>
 #include <cstring>
 #include <thread>
 
@@ -102,20 +103,31 @@ struct Analyser
         bright.assign ((size_t) frames, 0.0f);
         double flatAcc = 0.0, centAcc = 0.0, wAcc = 0.0;
         const int kLo = 3, kHi = std::min (Target::kN / 2, (int) (9000.0 * Target::kN / Target::kRate));
+        double eNext = 0.0;
         for (int f = 0; f < frames; ++f)
         {
-            const int s = f * Target::kHop - Target::kN / 2;
             double e = 0.0;
-            for (int i = 0; i < Target::kN; ++i)
-            {
-                const int k = s + i;
-                const float v = (k >= 0 && k < n) ? x[k] : 0.0f;
-                re[(size_t) i] = v * win[(size_t) i]; im[(size_t) i] = 0.0f;
-                e += (double) v * v;
+            if ((f & 1) == 0)
+            {   // two frames per transform (one as the real part, one as the imaginary part): half the work
+                auto fill = [&] (int fr, std::vector<float>& d)
+                {
+                    const int s = fr * Target::kHop - Target::kN / 2;
+                    double acc = 0.0;
+                    for (int i = 0; i < Target::kN; ++i) { const int k = s + i; const float v = (k >= 0 && k < n) ? x[k] : 0.0f; d[(size_t) i] = v * win[(size_t) i]; acc += (double) v * v; }
+                    return acc;
+                };
+                e = fill (f, re);
+                if (f + 1 < frames) eNext = fill (f + 1, im); else std::fill (im.begin(), im.end(), 0.0f);
+                fft.forward (re.data(), im.data());
             }
+            else e = eNext;
             loud[(size_t) f] = 10.0f * std::log10 ((float) (e / Target::kN) + 1.0e-12f);
-            fft.forward (re.data(), im.data());
-            for (int k = 0; k <= Target::kN / 2; ++k) pw[(size_t) k] = re[(size_t) k] * re[(size_t) k] + im[(size_t) k] * im[(size_t) k];
+            for (int k = 0; k <= Target::kN / 2; ++k)
+            {
+                const size_t j = (size_t) ((Target::kN - k) & (Target::kN - 1)), q = (size_t) k;
+                const float a = (f & 1) == 0 ? re[q] + re[j] : im[q] + im[j], b = (f & 1) == 0 ? im[q] - im[j] : re[j] - re[q];
+                pw[q] = 0.25f * (a * a + b * b);
+            }
             double bsum = 0.0, bw = 0.0;
             for (int b = 0; b < Target::kBands; ++b)
             {
@@ -155,7 +167,7 @@ inline std::vector<float> toMono22k (const Audio& a)
 {
     std::vector<float> m ((size_t) a.size());
     for (int i = 0; i < a.size(); ++i) m[(size_t) i] = 0.5f * (a.ch[0][(size_t) i] + a.ch[1][(size_t) i]);
-    return std::fabs (a.sr - Target::kRate) < 1.0 ? m : detail::resample (m, a.sr / Target::kRate);
+    return std::fabs (a.sr - Target::kRate) < 1.0 ? m : resampleClean (m, a.sr, Target::kRate);   // (without a low-pass, hats and noise above 11 kHz folded into the analysis)
 }
 } // namespace gp
 
@@ -164,8 +176,8 @@ inline Target makeTarget (const Audio& src)
     Target t;
     if (src.size() < 256) return t;
     std::vector<float> m = gp::toMono22k (src);
-    {   // remove DC and subsonic rumble (2nd order, 20 Hz); the synth has its own DC blocker
-        const float rc = std::exp (-6.2831853f * 20.0f / (float) Target::kRate);
+    {   // remove DC and subsonic rumble (2nd order, 10 Hz: at 20 Hz every 808 looked thinner than it is); the synth has its own DC blocker
+        const float rc = std::exp (-6.2831853f * 10.0f / (float) Target::kRate);
         for (int pass = 0; pass < 2; ++pass) { float x1 = 0.0f, y1 = 0.0f; for (auto& v : m) { const float y = v - x1 + rc * y1; x1 = v; y1 = y; v = y; } }
     }
     float pk = 0.0f; for (float v : m) pk = std::max (pk, std::fabs (v));
@@ -233,6 +245,7 @@ public:
 
     Parts parts (Patch& p)
     {
+        const NoDenormals nd;
         Parts out;
         p.level = 1.0f;
         // render a little longer, then cut off the start the same way as the sample's (slow attacks line up)
@@ -301,6 +314,7 @@ private:
 // sets patch.level so the patch is as loud as `refRms` (activeRms of the sample) - used for mutations and gene edits
 inline void calibrateLevel (Patch& p, float refRms, float seconds = 0.6f)
 {
+    const NoDenormals nd;
     Patch q = p; q.level = 1.0f;
     std::vector<float> L, R;
     const int n = (int) (seconds * Target::kRate);
@@ -462,53 +476,104 @@ public:
         for (int i = 0; i < kIslands; ++i)
         {
             auto& s = isl[(size_t) i];
-            s.ev = std::make_unique<Evaluator> (t);
             s.rng = Rng (seed + (uint64_t) i * 7919u);
-            if (start) { s.seeded = true; s.best = *start; }
+            if (start) { s.seeded = true; s.best = *start; rev = start->rev; }      // (an old sound keeps the old engine)
             else if (hint && i < 3) { s.hinted = true; s.best = *hint; s.hintSpread = i == 2 ? 0.12f : 0.0f; }
         }
-        { const int hc = (int) std::thread::hardware_concurrency(); threads = std::clamp (hc <= 2 ? hc : hc - 1, 1, kIslands); }   // leave a core for the host
+        const int hc = (int) std::thread::hardware_concurrency();
+        for (int k = std::clamp (hc * 3 / 4, 1, 16); --k >= 0;) evs.push_back (std::make_unique<Evaluator> (t));   // one per thread; a quarter of the CPU stays free for the host
     }
 
-    // one generation of every island (in parallel)
+    void setDone (int i) { isl[(size_t) i].done = true; }          // this island has given its sound: the others get its share of the CPU
+
+    // one generation of every island. All the renders go through one queue, so no core waits for the slowest island
+    // (the result does not depend on the number of threads)
     void round()
     {
-        forEachIsland ([this] (int i) { stepIsland (i); });
+        std::vector<std::pair<int, size_t>> jobs;
+        for (int i = 0; i < kIslands; ++i)
+        {
+            auto& s = isl[(size_t) i]; if (s.done) continue;
+            propose (i); s.fit.assign (s.cand.size(), 1.0e9f);
+            for (size_t k = 0; k < s.cand.size(); ++k) jobs.push_back ({ i, k });
+        }
+        parallel (jobs.size(), [&] (size_t j, Evaluator& e) { auto& s = isl[(size_t) jobs[j].first]; s.fit[jobs[j].second] = e.distance (s.cand[jobs[j].second]); });
+        parallel ((size_t) kIslands, [&] (size_t i, Evaluator&) { if (! isl[i].done) learn ((int) i); });
         ++rounds;
     }
 
-    // final touch: try every gene a step up and down, keep what helps (coordinate descent)
-    void polish (float step) { forEachIsland ([this, step] (int i) { polishIsland (i, step); }); }
-    void polishOne (int i, float step) { polishIsland (i, step); }      // one island only (the plant's progressive growth)
+    // the distance of many patches at once (also sets their levels)
+    std::vector<float> distances (std::vector<Patch>& p)
+    {
+        std::vector<float> d (p.size());
+        parallel (p.size(), [&] (size_t j, Evaluator& e) { d[j] = e.distance (p[j]); });
+        return d;
+    }
 
+    // final touch: every gene a step up and down (all tried at once), then the best of those moves together
+    void polish (float step) { for (int i = 0; i < kIslands; ++i) polishOne (i, step); }
+    void polishOne (int i, float step)
+    {
+        Island& s = isl[(size_t) i];
+        const int nd = kGenes + (searchRoot() ? 1 : 0);
+        for (int pass = 0; pass < 3; ++pass)
+        {
+            std::vector<Patch> tries; std::vector<int> gene;
+            for (int g = 0; g < nd; ++g)
+                for (float dir : { step, -step })
+                {
+                    Patch c = s.best;
+                    if (g == kGenes) c.root = std::clamp (c.root + dir * 24.0f, -30.0f, 24.0f); else c.g[(size_t) g] = std::clamp (c.g[(size_t) g] + dir, 0.0f, 1.0f);
+                    if (g < kGenes ? c.g[(size_t) g] == s.best.g[(size_t) g] : c.root == s.best.root) continue;
+                    tries.push_back (c); gene.push_back (g);
+                }
+            const auto d = distances (tries);
+            std::vector<size_t> good; for (size_t k = 0; k < d.size(); ++k) if (d[k] < s.d) good.push_back (k);
+            if (good.empty()) return;
+            std::sort (good.begin(), good.end(), [&] (size_t a, size_t b) { return d[a] < d[b]; });
+            const float before = s.d;
+            std::vector<Patch> mix; std::array<bool, kGenes + 1> moved {}; Patch q = s.best;
+            for (size_t k : good)
+            {
+                const auto g = (size_t) gene[k]; if (moved[g] || mix.size() >= 16) continue;
+                moved[g] = true;
+                if (g == (size_t) kGenes) q.root = tries[k].root; else q.g[g] = tries[k].g[g];
+                mix.push_back (q);
+            }
+            const auto dm = distances (mix);
+            for (size_t k = 0; k < mix.size(); ++k) if (dm[k] < s.d) { s.d = dm[k]; s.best = mix[k]; }
+            if (before - s.d < 0.02f) return;
+        }
+    }
     // test switches: the v8 synth (no osc 3 / vowel / noise envelope) and the weight of the timbre (MFCC) term
     bool v9Genes = true;
-    void setMfccWeight (float w) { for (auto& i : isl) i.ev->mfccWeight = w; }
+    void setMfccWeight (float w) { for (auto& e : evs) e->mfccWeight = w; }
 
     int rounds = 0;
     struct Island
     {
         Patch best; float d = 1.0e9f;
-        bool started = false, seeded = false, hinted = false;
+        bool started = false, seeded = false, hinted = false, done = false;
         float hintSpread = 0.0f;
         int stall = 0;
         Cma cma;
-        std::unique_ptr<Evaluator> ev;
+        std::vector<std::vector<double>> pop; std::vector<Patch> cand; std::vector<float> fit;      // this round's tries
         Rng rng { 1 };
     };
     const Island& island (int i) const { return isl[(size_t) i]; }
-    int threadCount() const { return threads; }
+    int threadCount() const { return (int) evs.size(); }
 
 private:
-    template <typename Fn> void forEachIsland (Fn fn)
+    // runs fn (0 .. n - 1, the thread's own evaluator); the calling thread helps
+    template <typename Fn> void parallel (size_t n, Fn fn)
     {
-        if (threads <= 1) { for (int i = 0; i < kIslands; ++i) fn (i); return; }
+        std::atomic<size_t> next { 0 };
+        auto work = [&] (size_t t) { for (size_t j; (j = next.fetch_add (1)) < n;) fn (j, *evs[t]); };
         std::vector<std::thread> pool;
-        for (int t = 0; t < threads; ++t)
-            pool.emplace_back ([&, t] { for (int i = t; i < kIslands; i += threads) fn (i); });
+        for (size_t t = 1; t < std::min (evs.size(), n); ++t) pool.emplace_back ([&, t] { lowerThreadPriority(); work (t); });
+        work (0);
         for (auto& th : pool) th.join();
     }
-
     bool searchRoot() const { return ! tg.pitched; }
     int dims() const { return kGenes + (searchRoot() ? 1 : 0); }
     std::vector<double> encode (const Patch& p) const
@@ -520,7 +585,7 @@ private:
     }
     Patch decode (const std::vector<double>& x) const
     {
-        Patch p;
+        Patch p; p.rev = rev;
         for (int i = 0; i < kGenes; ++i) p.g[(size_t) i] = (float) x[(size_t) i];
         if (! tg.pitched) p.g[gFine] = 0.5f;
         if (! v9Genes) { const Patch d; for (int g = kGenesV7; g < kGenes; ++g) p.g[(size_t) g] = d.g[(size_t) g]; }
@@ -563,72 +628,49 @@ private:
         return p;
     }
 
-    void stepIsland (int i)
+    // what this island wants to hear next
+    void propose (int i)
     {
         Island& s = isl[(size_t) i];
+        s.cand.clear();
+        if (s.started) { s.cma.ask (s.pop); for (auto& x : s.pop) s.cand.push_back (decode (x)); }
+        else if (s.seeded) s.cand.push_back (s.best);
+        else if (s.hinted)
+        {
+            Patch h = s.best;
+            if (! v9Genes) { const Patch d; for (int g = kGenesV7; g < kGenes; ++g) h.g[(size_t) g] = d.g[(size_t) g]; }
+            if (! tg.pitched) h.root = s.rng.range (-24.0f, 12.0f);
+            for (int k = 0; k < (s.hintSpread > 0.0f ? 6 : 1); ++k)
+            {
+                Patch c = h;
+                if (s.hintSpread > 0.0f) for (auto& v : c.g) v = std::clamp (v + (s.rng.uni() - 0.5f) * 2.0f * s.hintSpread, 0.0f, 1.0f);
+                s.cand.push_back (c);
+            }
+        }
+        else for (int k = 0; k < 12; ++k) s.cand.push_back (guess (s.rng));
+    }
+
+    // what it makes of the distances
+    void learn (int i)
+    {
+        Island& s = isl[(size_t) i];
+        bool improved = false;
+        for (size_t k = 0; k < s.cand.size(); ++k) if (s.fit[k] < s.d) { s.d = s.fit[k]; s.best = s.cand[k]; improved = true; }
         if (! s.started)
         {
-            if (s.seeded)
-            {
-                Patch c = s.best; s.d = s.ev->distance (c); s.best = c;
-                s.cma.init (encode (s.best), 0.08, s.rng.next());
-            }
-            else if (s.hinted)
-            {
-                Patch h = s.best;
-                if (! v9Genes) { const Patch d; for (int g = kGenesV7; g < kGenes; ++g) h.g[(size_t) g] = d.g[(size_t) g]; }
-                if (! tg.pitched) h.root = s.rng.range (-24.0f, 12.0f);
-                s.d = 1.0e9f;
-                for (int k = 0; k < (s.hintSpread > 0.0f ? 6 : 1); ++k)
-                {
-                    Patch c = h;
-                    if (k > 0 || s.hintSpread > 0.0f) for (auto& v : c.g) v = std::clamp (v + (s.rng.uni() - 0.5f) * 2.0f * s.hintSpread, 0.0f, 1.0f);
-                    const float d = s.ev->distance (c);
-                    if (d < s.d) { s.d = d; s.best = c; }
-                }
-                s.cma.init (encode (s.best), i == 0 ? 0.12 : 0.18, s.rng.next());
-            }
-            else
-            {
-                for (int k = 0; k < 12; ++k) { Patch c = guess (s.rng); const float d = s.ev->distance (c); if (d < s.d) { s.d = d; s.best = c; } }
-                s.cma.init (encode (s.best), 0.22, s.rng.next());
-            }
+            s.cma.init (encode (s.best), s.seeded ? 0.08 : s.hinted ? (i == 0 ? 0.12 : 0.18) : 0.22, s.rng.next());
             s.started = true;
             return;
         }
-        std::vector<std::vector<double>> pop;
-        s.cma.ask (pop);
-        std::vector<float> fit (pop.size());
-        bool improved = false;
-        for (size_t k = 0; k < pop.size(); ++k)
-        {
-            Patch c = decode (pop[k]);
-            fit[k] = s.ev->distance (c);
-            if (fit[k] < s.d) { s.d = fit[k]; s.best = c; improved = true; }
-        }
-        s.cma.tell (pop, fit);
+        s.cma.tell (s.pop, s.fit);
         s.stall = improved ? 0 : s.stall + 1;
         // stuck: restart around the best with a fresh step size
         if (s.cma.sigma < 0.01 || s.stall > 12) { s.cma.init (encode (s.best), 0.15, s.rng.next()); s.stall = 0; }
     }
-
-    void polishIsland (int i, float step)
-    {
-        Island& s = isl[(size_t) i];
-        for (int gI = 0; gI < kGenes; ++gI)
-            for (float dir : { 1.0f, -1.0f })
-            {
-                Patch c = s.best;
-                c.g[(size_t) gI] = std::clamp (c.g[(size_t) gI] + dir * step, 0.0f, 1.0f);
-                if (c.g[(size_t) gI] == s.best.g[(size_t) gI]) continue;
-                const float d = s.ev->distance (c);
-                if (d < s.d) { s.d = d; s.best = c; break; }
-            }
-    }
-
     const Target& tg;
     std::array<Island, kIslands> isl;
-    int threads = 1;
+    std::vector<std::unique_ptr<Evaluator>> evs;      // one per thread
+    int rev = kVoiceRev;                              // the engine the found patches play on
 };
 
 struct Element { const char* name; struct W { int gene; float w; }; W w[4]; int n; };

@@ -169,6 +169,7 @@ private:
     int auditionVoiceLeft = 0, auditionVoice = -1;
     uint64_t auditionAge = 0;
     double hostRate = 44100.0;
+    float lastVol = -1.0f;                                     // the volume glides over a block (no zipper noise); < 0 = jump
     std::atomic<float>* pMutation = nullptr;
     std::atomic<float>* pVolume = nullptr;
     juce::AudioFormatManager formats;

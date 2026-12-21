@@ -3,7 +3,6 @@
 #include "../Source/PluginProcessor.h"
 #include <cstdio>
 #include <cstdlib>
-#include <dlfcn.h>
 #include <new>
 
 static thread_local bool g_audio = false;
